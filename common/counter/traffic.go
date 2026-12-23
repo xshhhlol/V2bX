@@ -72,3 +72,17 @@ func (c *TrafficCounter) Tx(uuid string, n int) {
 	cts := c.GetCounter(uuid)
 	cts.UpCounter.Add(int64(n))
 }
+
+// TakeAbove leaves traffic below the reporting threshold for the next poll.
+// Swap includes any concurrent increments since the check. A Load followed
+// by Store(0) would discard those bytes on a busy connection.
+func (s *TrafficStorage) TakeAbove(minBytes int64, reset bool) (up, down int64, ok bool) {
+	up, down = s.UpCounter.Load(), s.DownCounter.Load()
+	if up+down <= minBytes {
+		return 0, 0, false
+	}
+	if reset {
+		up, down = s.UpCounter.Swap(0), s.DownCounter.Swap(0)
+	}
+	return up, down, up+down > 0
+}

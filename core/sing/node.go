@@ -471,7 +471,9 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 }
 
 func (b *Sing) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) error {
+	b.users.mapLock.Lock()
 	b.nodeReportMinTrafficBytes[tag] = config.ReportMinTraffic * 1024
+	b.users.mapLock.Unlock()
 	var externalPlan *externalweb.Node
 	var err error
 	if config.SingOptions.ExternalWeb != nil && config.SingOptions.ExternalWeb.Enabled {

@@ -113,6 +113,9 @@ func (b *Sing) AddUsers(p *core.AddUsersParams) (added int, err error) {
 	if err != nil {
 		return 0, err
 	}
+	if len(b.users.uidMap) == 0 && len(p.Users) > 0 {
+		b.users.uidMap = make(map[string]int, len(p.Users))
+	}
 	for i := range p.Users {
 		b.users.uidMap[p.Users[i].Uuid] = p.Users[i].Id
 	}
@@ -141,12 +144,10 @@ func shadowsocksUserPassword(value, method string) (string, error) {
 func (b *Sing) GetUserTraffic(tag, uuid string, reset bool) (up int64, down int64) {
 	if v, ok := b.hookServer.counter.Load(tag); ok {
 		c := v.(*counter.TrafficCounter)
-		up = c.GetUpCount(uuid)
-		down = c.GetDownCount(uuid)
-		if reset {
-			c.Reset(uuid)
+		if stored, ok := c.Counters.Load(uuid); ok {
+			up, down, _ = stored.(*counter.TrafficStorage).TakeAbove(0, reset)
+			return
 		}
-		return
 	}
 	return 0, 0
 }
@@ -158,22 +159,18 @@ func (b *Sing) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic,
 	defer b.users.mapLock.RUnlock()
 	if v, ok := hook.counter.Load(tag); ok {
 		c := v.(*counter.TrafficCounter)
+		minimum := b.nodeReportMinTrafficBytes[tag]
 		c.Counters.Range(func(key, value interface{}) bool {
 			uuid := key.(string)
 			traffic := value.(*counter.TrafficStorage)
-			up := traffic.UpCounter.Load()
-			down := traffic.DownCounter.Load()
-			if up+down > b.nodeReportMinTrafficBytes[tag] {
-				if reset {
-					traffic.UpCounter.Store(0)
-					traffic.DownCounter.Store(0)
-				}
-				if b.users.uidMap[uuid] == 0 {
+			if up, down, report := traffic.TakeAbove(minimum, reset); report {
+				uid := b.users.uidMap[uuid]
+				if uid == 0 {
 					c.Delete(uuid)
 					return true
 				}
 				trafficSlice = append(trafficSlice, panel.UserTraffic{
-					UID:      b.users.uidMap[uuid],
+					UID:      uid,
 					Upload:   up,
 					Download: down,
 				})
@@ -219,9 +216,10 @@ func (b *Sing) DelUsers(users []panel.UserInfo, tag string, info *panel.NodeInfo
 	uuids := make([]string, len(users))
 	b.users.mapLock.Lock()
 	defer b.users.mapLock.Unlock()
+	v, _ := b.hookServer.counter.Load(tag)
+	c, _ := v.(*counter.TrafficCounter)
 	for i := range users {
-		if v, ok := b.hookServer.counter.Load(tag); ok {
-			c := v.(*counter.TrafficCounter)
+		if c != nil {
 			c.Delete(users[i].Uuid)
 		}
 		delete(b.users.uidMap, users[i].Uuid)

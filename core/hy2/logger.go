@@ -46,74 +46,66 @@ var logFormatMap = map[string]zapcore.EncoderConfig{
 	},
 }
 
-func (l *serverLogger) Connect(addr net.Addr, uuid string, tx uint64) {
-	limiterinfo, err := limiter.GetLimiter(l.Tag)
+func (l *serverLogger) checkLimit(addr net.Addr, uuid string) {
+	info, err := limiter.GetLimiter(l.Tag)
 	if err != nil {
 		l.logger.Panic("Get limiter error", zap.String("tag", l.Tag), zap.Error(err))
 	}
-	if _, r := limiterinfo.CheckLimit(format.UserTag(l.Tag, uuid), extractIPFromAddr(addr), addr.Network() == "tcp", true); r {
-		if userLimit, ok := limiterinfo.UserLimitInfo.Load(format.UserTag(l.Tag, uuid)); ok {
-			userLimit.(*limiter.UserLimitInfo).OverLimit = true
-		}
-	} else {
-		if userLimit, ok := limiterinfo.UserLimitInfo.Load(format.UserTag(l.Tag, uuid)); ok {
-			userLimit.(*limiter.UserLimitInfo).OverLimit = false
-		}
+	key := format.UserTag(l.Tag, uuid)
+	_, reject := info.CheckLimit(key, extractIPFromAddr(addr), addr.Network() == "tcp", true)
+	if v, ok := info.UserLimitInfo.Load(key); ok {
+		v.(*limiter.UserLimitInfo).OverLimit.Store(reject)
 	}
-	l.logger.Info("client connected", zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.Uint64("tx", tx))
+}
+
+func (l *serverLogger) Connect(addr net.Addr, uuid string, tx uint64) {
+	l.checkLimit(addr, uuid)
+	if entry := l.logger.Check(zap.InfoLevel, "client connected"); entry != nil {
+		entry.Write(zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.Uint64("tx", tx))
+	}
 }
 
 func (l *serverLogger) Disconnect(addr net.Addr, uuid string, err error) {
-	l.logger.Info("client disconnected", zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.Error(err))
+	if entry := l.logger.Check(zap.InfoLevel, "client disconnected"); entry != nil {
+		entry.Write(zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.Error(err))
+	}
 }
 
 func (l *serverLogger) TCPRequest(addr net.Addr, uuid, reqAddr string) {
-	limiterinfo, err := limiter.GetLimiter(l.Tag)
-	if err != nil {
-		l.logger.Panic("Get limiter error", zap.String("tag", l.Tag), zap.Error(err))
+	l.checkLimit(addr, uuid)
+	if entry := l.logger.Check(zap.DebugLevel, "TCP request"); entry != nil {
+		entry.Write(zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.String("reqAddr", reqAddr))
 	}
-	if _, r := limiterinfo.CheckLimit(format.UserTag(l.Tag, uuid), extractIPFromAddr(addr), addr.Network() == "tcp", true); r {
-		if userLimit, ok := limiterinfo.UserLimitInfo.Load(format.UserTag(l.Tag, uuid)); ok {
-			userLimit.(*limiter.UserLimitInfo).OverLimit = true
-		}
-	} else {
-		if userLimit, ok := limiterinfo.UserLimitInfo.Load(format.UserTag(l.Tag, uuid)); ok {
-			userLimit.(*limiter.UserLimitInfo).OverLimit = false
-		}
-	}
-	l.logger.Debug("TCP request", zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.String("reqAddr", reqAddr))
 }
 
 func (l *serverLogger) TCPError(addr net.Addr, uuid, reqAddr string, err error) {
 	if err == nil {
-		l.logger.Debug("TCP closed", zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.String("reqAddr", reqAddr))
+		if entry := l.logger.Check(zap.DebugLevel, "TCP closed"); entry != nil {
+			entry.Write(zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.String("reqAddr", reqAddr))
+		}
 	} else {
-		l.logger.Debug("TCP error", zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.String("reqAddr", reqAddr), zap.Error(err))
+		if entry := l.logger.Check(zap.DebugLevel, "TCP error"); entry != nil {
+			entry.Write(zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.String("reqAddr", reqAddr), zap.Error(err))
+		}
 	}
 }
 
 func (l *serverLogger) UDPRequest(addr net.Addr, uuid string, sessionId uint32, reqAddr string) {
-	limiterinfo, err := limiter.GetLimiter(l.Tag)
-	if err != nil {
-		l.logger.Panic("Get limiter error", zap.String("tag", l.Tag), zap.Error(err))
+	l.checkLimit(addr, uuid)
+	if entry := l.logger.Check(zap.DebugLevel, "UDP request"); entry != nil {
+		entry.Write(zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.Uint32("sessionId", sessionId), zap.String("reqAddr", reqAddr))
 	}
-	if _, r := limiterinfo.CheckLimit(format.UserTag(l.Tag, uuid), extractIPFromAddr(addr), addr.Network() == "tcp", true); r {
-		if userLimit, ok := limiterinfo.UserLimitInfo.Load(format.UserTag(l.Tag, uuid)); ok {
-			userLimit.(*limiter.UserLimitInfo).OverLimit = true
-		}
-	} else {
-		if userLimit, ok := limiterinfo.UserLimitInfo.Load(format.UserTag(l.Tag, uuid)); ok {
-			userLimit.(*limiter.UserLimitInfo).OverLimit = false
-		}
-	}
-	l.logger.Debug("UDP request", zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.Uint32("sessionId", sessionId), zap.String("reqAddr", reqAddr))
 }
 
 func (l *serverLogger) UDPError(addr net.Addr, uuid string, sessionId uint32, err error) {
 	if err == nil {
-		l.logger.Debug("UDP closed", zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.Uint32("sessionId", sessionId))
+		if entry := l.logger.Check(zap.DebugLevel, "UDP closed"); entry != nil {
+			entry.Write(zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.Uint32("sessionId", sessionId))
+		}
 	} else {
-		l.logger.Debug("UDP error", zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.Uint32("sessionId", sessionId), zap.Error(err))
+		if entry := l.logger.Check(zap.DebugLevel, "UDP error"); entry != nil {
+			entry.Write(zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.Uint32("sessionId", sessionId), zap.Error(err))
+		}
 	}
 }
 

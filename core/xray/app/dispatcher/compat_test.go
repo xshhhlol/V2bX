@@ -82,3 +82,30 @@ func TestXrayLinkManagerRevocation(t *testing.T) {
 		}
 	}
 }
+
+func TestConcurrentFirstUserConnections(t *testing.T) {
+	var d DefaultDispatcher
+	var workers sync.WaitGroup
+	var connections [500]compatibilityLink
+	start := make(chan struct{})
+	for i := range connections {
+		workers.Go(func() {
+			<-start
+			m := d.userLinks("user")
+			c := &connections[i]
+			m.AddLink(&ManagedWriter{writer: c, manager: m}, c)
+			d.userTraffic("node", "user").UpCounter.Add(1)
+		})
+	}
+	close(start)
+	workers.Wait()
+	if n := d.userTraffic("node", "user").UpCounter.Load(); n != int64(len(connections)) {
+		t.Fatalf("accounted for %d connections", n)
+	}
+	d.userLinks("user").CloseAll()
+	for i := range connections {
+		if !connections[i].closed.Load() {
+			t.Fatalf("connection %d survived revocation", i)
+		}
+	}
+}

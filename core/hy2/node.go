@@ -56,7 +56,9 @@ func (h *Hysteria2) AddNode(tag string, info *panel.NodeInfo, config *conf.Optio
 		return err
 	}
 	n.Hy2server = s
+	h.nodesMu.Lock()
 	h.Hy2nodes[tag] = n
+	h.nodesMu.Unlock()
 	go func() {
 		if err := s.Serve(); err != nil {
 			if !strings.Contains(err.Error(), "quic: server closed") {
@@ -68,7 +70,13 @@ func (h *Hysteria2) AddNode(tag string, info *panel.NodeInfo, config *conf.Optio
 }
 
 func (h *Hysteria2) DelNode(tag string) error {
-	err := h.Hy2nodes[tag].Hy2server.Close()
+	h.nodesMu.Lock()
+	defer h.nodesMu.Unlock()
+	node, ok := h.Hy2nodes[tag]
+	if !ok {
+		return nil
+	}
+	err := node.Hy2server.Close()
 	if err != nil {
 		return err
 	}

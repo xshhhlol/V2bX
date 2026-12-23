@@ -68,6 +68,7 @@ type Service[U comparable] struct {
 	geckoMaxPacketSize    int
 	tlsConfig             aTLS.ServerConfig
 	quicConfig            *quic.Config
+	userAccess            sync.RWMutex
 	userMap               map[string]U
 	udpDisabled           bool
 	udpTimeout            time.Duration
@@ -149,11 +150,13 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 }
 
 func (s *Service[U]) UpdateUsers(userList []U, passwordList []string) {
-	userMap := make(map[string]U)
+	userMap := make(map[string]U, len(userList))
 	for i, user := range userList {
 		userMap[passwordList[i]] = user
 	}
+	s.userAccess.Lock()
 	s.userMap = userMap
+	s.userAccess.Unlock()
 }
 
 func (s *Service[U]) Start(conn net.PacketConn) error {
@@ -280,7 +283,9 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		request := protocol.AuthRequestFromHeader(r.Header)
+		s.userAccess.RLock()
 		user, loaded := s.userMap[request.Auth]
+		s.userAccess.RUnlock()
 		if !loaded {
 			s.masqueradeHandler.ServeHTTP(w, r)
 			return

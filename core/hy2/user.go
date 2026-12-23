@@ -5,7 +5,6 @@ import (
 	"sync"
 
 	"github.com/InazumaV/V2bX/api/panel"
-	"github.com/InazumaV/V2bX/common/counter"
 	vCore "github.com/InazumaV/V2bX/core"
 	"github.com/apernet/hysteria/core/v2/server"
 )
@@ -27,75 +26,59 @@ func (v *V2bX) Authenticate(addr net.Addr, auth string, tx uint64) (ok bool, id 
 }
 
 func (h *Hysteria2) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
-	var wg sync.WaitGroup
-	for _, user := range p.Users {
-		wg.Add(1)
-		go func(u panel.UserInfo) {
-			defer wg.Done()
-			h.Auth.mutex.Lock()
-			h.Auth.usersMap[u.Uuid] = u.Id
-			h.Auth.mutex.Unlock()
-		}(user)
+	h.Auth.mutex.Lock()
+	defer h.Auth.mutex.Unlock()
+	if h.Auth.usersMap == nil {
+		h.Auth.usersMap = make(map[string]int, len(p.Users))
 	}
-	wg.Wait()
+	for _, u := range p.Users {
+		h.Auth.usersMap[u.Uuid] = u.Id
+	}
 	return len(p.Users), nil
 }
 
+func (h *Hysteria2) trafficHook(tag string) *HookServer {
+	h.nodesMu.RLock()
+	defer h.nodesMu.RUnlock()
+	hook, _ := h.Hy2nodes[tag].TrafficLogger.(*HookServer)
+	return hook
+}
+
 func (h *Hysteria2) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo) error {
-	var wg sync.WaitGroup
-	for _, user := range users {
-		wg.Add(1)
-		if v, ok := h.Hy2nodes[tag].TrafficLogger.(*HookServer).Counter.Load(tag); ok {
-			c := v.(*counter.TrafficCounter)
-			c.Delete(user.Uuid)
+	hook := h.trafficHook(tag)
+	h.Auth.mutex.Lock()
+	defer h.Auth.mutex.Unlock()
+	for _, u := range users {
+		delete(h.Auth.usersMap, u.Uuid)
+		if hook != nil {
+			hook.traffic.Delete(u.Uuid)
 		}
-		go func(u panel.UserInfo) {
-			defer wg.Done()
-			h.Auth.mutex.Lock()
-			delete(h.Auth.usersMap, u.Uuid)
-			h.Auth.mutex.Unlock()
-		}(user)
 	}
-	wg.Wait()
 	return nil
 }
 
 func (h *Hysteria2) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic, error) {
-	trafficSlice := make([]panel.UserTraffic, 0)
-	h.Auth.mutex.RLock()
-	defer h.Auth.mutex.RUnlock()
-	if _, ok := h.Hy2nodes[tag]; !ok {
+	hook := h.trafficHook(tag)
+	if hook == nil {
 		return nil, nil
 	}
-	hook := h.Hy2nodes[tag].TrafficLogger.(*HookServer)
-	if v, ok := hook.Counter.Load(tag); ok {
-		c := v.(*counter.TrafficCounter)
-		c.Counters.Range(func(key, value interface{}) bool {
-			uuid := key.(string)
-			traffic := value.(*counter.TrafficStorage)
-			up := traffic.UpCounter.Load()
-			down := traffic.DownCounter.Load()
-			if up+down > hook.ReportMinTrafficBytes {
-				if reset {
-					traffic.UpCounter.Store(0)
-					traffic.DownCounter.Store(0)
-				}
-				if h.Auth.usersMap[uuid] == 0 {
-					c.Delete(uuid)
-					return true
-				}
-				trafficSlice = append(trafficSlice, panel.UserTraffic{
-					UID:      h.Auth.usersMap[uuid],
-					Upload:   up,
-					Download: down,
-				})
-			}
+	var result []panel.UserTraffic
+	h.Auth.mutex.RLock()
+	defer h.Auth.mutex.RUnlock()
+	hook.traffic.Range(func(key, value any) bool {
+		id := key.(string)
+		traffic := value.(*userTraffic)
+		up, down, ok := traffic.TakeAbove(hook.ReportMinTrafficBytes, reset)
+		if !ok {
 			return true
-		})
-		if len(trafficSlice) == 0 {
-			return nil, nil
 		}
-		return trafficSlice, nil
-	}
-	return nil, nil
+		uid := h.Auth.usersMap[id]
+		if uid == 0 {
+			hook.traffic.Delete(id)
+			return true
+		}
+		result = append(result, panel.UserTraffic{UID: uid, Upload: up, Download: down})
+		return true
+	})
+	return result, nil
 }

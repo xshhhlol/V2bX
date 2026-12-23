@@ -93,57 +93,65 @@ func (c *auditPacketWriter) WriterReplaceable() bool { return false }
 func (c *auditPacketWriter) WritePacket(b *buf.Buffer, d M.Socksaddr) error {
 	a := c.association
 	l := a.limiter
-	m := a.metadata
-	if m.Destination != d {
-		m.DestinationAddresses = nil
-		m.Domain = ""
-		m.Protocol = ""
-		m.RouteOriginalDestination = M.Socksaddr{}
+	m := &a.metadata
+	domain, protocol := "", ""
+	if d == m.Destination {
+		domain, protocol = m.Domain, m.Protocol
 	}
-	m.Destination = d
 	if l.NeedsSniff() || l.WatchesVisits() {
-		domain, proto := c.inspect.Inspect(d, b.Bytes(), l.HasProtocolRules())
-		if domain != "" {
-			m.Domain = domain
+		name, proto := c.inspect.Inspect(d, b.Bytes(), l.HasProtocolRules())
+		if name != "" {
+			domain = name
 		}
 		if proto != "" {
-			m.Protocol = proto
+			protocol = proto
 		}
 		var hit limiter.RuleHit
 		// Raw destinations were checked by ReadPacket. Only a sniffed name
 		// adds destination candidates; cache that decision per association.
-		if m.Domain != "" {
-			if matched, denied := c.names.Check(l, "udp", d.String(), m.Domain); denied {
+		if domain != "" {
+			if matched, denied := c.names.Check(l, "udp", a.address(d), domain); denied {
 				hit = matched
 			}
 		}
 		if hit.Label == "" {
-			hit, _ = l.ProtocolHit(m.Protocol)
+			hit, _ = l.ProtocolHit(protocol)
 		}
 		if hit.Label != "" {
-			l.RecordVisit(m.Inbound, m.User, m.Source.Addr.String(), d.String(), m.Domain, hit)
+			l.RecordVisit(m.Inbound, m.User, m.Source.Addr.String(), a.address(d), domain, hit)
 			b.Release()
 			return fmt.Errorf("UDP payload blocked by panel rule %s", hit.Label)
 		}
 	}
 	// Connected UDP and the initial destination NAT may keep the address
 	// selected when the socket was opened even after a DNS or rule update.
-	if c.dialed.IsValid() && (c.connected || d == a.metadata.Destination) {
+	target := d
+	if c.dialed.IsValid() && (c.connected || d == m.Destination) {
 		if hit, ok := l.IPHit(c.dialed); ok {
-			l.RecordVisit(m.Inbound, m.User, m.Source.Addr.String(), d.String(), m.Domain, hit)
+			l.RecordVisit(m.Inbound, m.User, m.Source.Addr.String(), a.address(d), domain, hit)
 			b.Release()
 			return fmt.Errorf("UDP destination %s blocked by panel", c.dialed)
 		}
-	} else if err := a.hook.pinDestination(a.ctx, l, &m); err != nil {
-		b.Release()
+	} else if d.IsDomain() && l.HasIPRules() {
+		// Only DNS resolution needs a writable copy in the lookup context.
+		pinned := *m
+		if d != m.Destination {
+			pinned.DestinationAddresses = nil
+			pinned.RouteOriginalDestination = M.Socksaddr{}
+		}
+		pinned.Destination, pinned.Domain, pinned.Protocol = d, domain, protocol
+		if err := a.hook.pinDestination(a.ctx, l, &pinned); err != nil {
+			b.Release()
+			return err
+		}
+		target = pinned.Destination
+	}
+	if err := c.PacketConn.WritePacket(b, target); err != nil {
 		return err
 	}
-	if err := c.PacketConn.WritePacket(b, m.Destination); err != nil {
-		return err
-	}
-	if d != c.lastAddress || m.Domain != c.lastDomain {
-		l.RecordVisit(m.Inbound, m.User, m.Source.Addr.String(), d.String(), m.Domain, limiter.RuleHit{})
-		c.lastAddress, c.lastDomain = d, m.Domain
+	if d != c.lastAddress || domain != c.lastDomain {
+		l.RecordVisit(m.Inbound, m.User, m.Source.Addr.String(), a.address(d), domain, limiter.RuleHit{})
+		c.lastAddress, c.lastDomain = d, domain
 	}
 	return nil
 }

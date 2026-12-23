@@ -1,8 +1,6 @@
 package node
 
 import (
-	"strconv"
-
 	"github.com/InazumaV/V2bX/api/panel"
 	log "github.com/sirupsen/logrus"
 )
@@ -26,7 +24,7 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 		log.Print(err)
 	} else if len(*onlineDevice) > 0 {
 		// Only report user has traffic > 100kb to allow ping test
-		var result []panel.OnlineUser
+		reported := 0
 		var nocountUID = make(map[int]struct{})
 		for _, traffic := range userTraffic {
 			total := traffic.Upload + traffic.Download
@@ -34,15 +32,12 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 				nocountUID[traffic.UID] = struct{}{}
 			}
 		}
+		data := make(map[int][]string)
 		for _, online := range *onlineDevice {
 			if _, ok := nocountUID[online.UID]; !ok {
-				result = append(result, online)
+				data[online.UID] = append(data[online.UID], online.IP)
+				reported++
 			}
-		}
-		data := make(map[int][]string)
-		for _, onlineuser := range result {
-			// json structure: { UID1:["ip1","ip2"],UID2:["ip3","ip4"] }
-			data[onlineuser.UID] = append(data[onlineuser.UID], onlineuser.IP)
 		}
 		if err = c.apiClient.ReportNodeOnlineUsers(&data); err != nil {
 			log.WithFields(log.Fields{
@@ -50,7 +45,7 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 				"err": err,
 			}).Info("Report online users failed")
 		} else {
-			log.WithField("tag", c.tag).Infof("Total %d online users, %d Reported", len(*onlineDevice), len(result))
+			log.WithField("tag", c.tag).Infof("Total %d online users, %d Reported", len(*onlineDevice), reported)
 			log.WithField("tag", c.tag).Debugf("Online users: %+v", data)
 		}
 	}
@@ -59,25 +54,38 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 	return nil
 }
 
-func compareUserList(old, new []panel.UserInfo) (deleted, added []panel.UserInfo) {
-	oldMap := make(map[string]int)
-	for i, user := range old {
-		key := user.Uuid + strconv.Itoa(user.SpeedLimit)
-		oldMap[key] = i
+// The panel usually sends the same ordering and a few edits. Skip unchanged
+// edges before indexing the middle. Only UUID and speed were part of the
+// old identity; an unrelated metadata change must not disconnect a session.
+func compareUserList(old, next []panel.UserInfo) (deleted, added []panel.UserInfo) {
+	type identity struct {
+		uuid  string
+		speed int
 	}
-
-	for _, user := range new {
-		key := user.Uuid + strconv.Itoa(user.SpeedLimit)
-		if _, exists := oldMap[key]; !exists {
-			added = append(added, user)
+	key := func(u panel.UserInfo) identity { return identity{u.Uuid, u.SpeedLimit} }
+	for len(old) > 0 && len(next) > 0 && key(old[0]) == key(next[0]) {
+		old, next = old[1:], next[1:]
+	}
+	for len(old) > 0 && len(next) > 0 && key(old[len(old)-1]) == key(next[len(next)-1]) {
+		old, next = old[:len(old)-1], next[:len(next)-1]
+	}
+	if len(old) == 0 || len(next) == 0 {
+		return append(deleted, old...), append(added, next...)
+	}
+	indices := make(map[identity]int, len(old))
+	for i, u := range old {
+		indices[key(u)] = i
+	}
+	for _, u := range next {
+		k := key(u)
+		if _, ok := indices[k]; ok {
+			delete(indices, k)
 		} else {
-			delete(oldMap, key)
+			added = append(added, u)
 		}
 	}
-
-	for _, index := range oldMap {
-		deleted = append(deleted, old[index])
+	for _, i := range indices {
+		deleted = append(deleted, old[i])
 	}
-
 	return deleted, added
 }
