@@ -11,6 +11,7 @@ import (
 
 	"github.com/apernet/hysteria/core/v2/client"
 	"github.com/apernet/hysteria/core/v2/internal/integration_tests/mocks"
+	"github.com/apernet/hysteria/core/v2/internal/protocol"
 	"github.com/apernet/hysteria/core/v2/server"
 )
 
@@ -61,8 +62,11 @@ func TestClientServerTrafficLoggerTCP(t *testing.T) {
 		sobConnChCloseFunc()
 		return nil
 	})
-	serverOb.EXPECT().TCP(addr).Return(sobConn, nil).Once()
-	trafficLogger.EXPECT().TraceStream(mock.Anything, mock.Anything).Return().Once()
+	serverOb.EXPECT().TCP(mock.Anything, addr).Return(sobConn, nil).Once()
+	traced := make(chan *server.StreamStats, 1)
+	trafficLogger.EXPECT().TraceStream(mock.Anything, mock.Anything).Run(func(_ server.HyStream, stats *server.StreamStats) {
+		traced <- stats
+	}).Return().Once()
 
 	conn, err := c.TCP(addr)
 	assert.NoError(t, err)
@@ -96,6 +100,18 @@ func TestClientServerTrafficLoggerTCP(t *testing.T) {
 	// The client should be disconnected
 	_, err = c.TCP("whatever")
 	assert.Error(t, err)
+
+	// The remote close can reach the client before the stream's final defer.
+	// Wait for its atomic state transition before testify reflects on the
+	// recorded StreamStats pointer during mock cleanup.
+	select {
+	case stats := <-traced:
+		assert.Eventually(t, func() bool {
+			return stats.State.Load() == server.StreamStateClosed
+		}, 3*time.Second, time.Millisecond)
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing TCP stream trace")
+	}
 }
 
 // TestClientServerTrafficLoggerUDP tests that the traffic logger is correctly called for UDP sessions,
@@ -145,7 +161,7 @@ func TestClientServerTrafficLoggerUDP(t *testing.T) {
 		sobConnChCloseFunc()
 		return nil
 	})
-	serverOb.EXPECT().UDP(addr).Return(sobConn, nil).Once()
+	serverOb.EXPECT().UDP(mock.Anything, addr).Return(sobConn, nil).Once()
 
 	conn, err := c.UDP()
 	assert.NoError(t, err)
@@ -164,6 +180,29 @@ func TestClientServerTrafficLoggerUDP(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, rAddr, addr)
 	assert.Equal(t, "big mad", string(bs))
+
+	// An oversized reply must neither be truncated and forwarded nor billed.
+	// The next valid datagram must still arrive on the same association.
+	sobConnCh <- make([]byte, protocol.MaxUDPSize+1)
+	// Cover both sides of the old serialization limit, including the address.
+	// Retrying as QUIC fragments must bill the payload exactly once.
+	limit := protocol.MaxUDPSize - (&protocol.UDPMessage{Addr: addr}).HeaderSize()
+	for _, size := range []int{3000, limit, limit + 1, protocol.MaxUDPSize} {
+		large := make([]byte, size)
+		for i := range large {
+			large[i] = byte(i)
+		}
+		trafficLogger.EXPECT().LogTraffic("nobody", uint64(0), uint64(size)).Return(true).Once()
+		sobConnCh <- large
+		timeout := time.AfterFunc(5*time.Second, func() { c.Close() })
+		bs, rAddr, err = conn.Receive()
+		timeout.Stop()
+		if err != nil {
+			t.Fatalf("receiving %d-byte reply: %v", size, err)
+		}
+		assert.Equal(t, addr, rAddr)
+		assert.Equal(t, large, bs)
+	}
 
 	// Client reads from server again but blocked
 	trafficLogger.EXPECT().LogTraffic("nobody", uint64(0), uint64(4)).Return(false).Once()

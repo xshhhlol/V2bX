@@ -1,9 +1,10 @@
 package panel
 
 import (
-	"errors"
+	"context"
 	"fmt"
 	"net"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +19,8 @@ import (
 
 type Client struct {
 	client           *resty.Client
+	poll             context.Context
+	cancel           context.CancelFunc
 	APIHost          string
 	APISendIP        string
 	Token            string
@@ -25,6 +28,8 @@ type Client struct {
 	NodeId           int
 	nodeEtag         string
 	userEtag         string
+	pendingUserEtag  string
+	lastUserCount    int
 	responseBodyHash string
 	UserList         *UserListBody
 	AliveMap         *AliveMap
@@ -36,7 +41,7 @@ func New(c *conf.ApiConfig) (*Client, error) {
 		client = resty.NewWithLocalAddr(&net.TCPAddr{
 			IP: net.ParseIP(c.APISendIP),
 		})
-	} else {	
+	} else {
 		client = resty.New()
 	}
 	client.SetRetryCount(3)
@@ -45,14 +50,10 @@ func New(c *conf.ApiConfig) (*Client, error) {
 	} else {
 		client.SetTimeout(5 * time.Second)
 	}
-	client.OnError(func(req *resty.Request, err error) {
-		var v *resty.ResponseError
-		if errors.As(err, &v) {
-			// v.Response contains the last response from the server
-			// v.Err contains the original error
-			logrus.Error(v.Err)
-		}
-	})
+	// Resty logs transport failures before its OnError hooks. Never write
+	// the API key from a retry URL to the service log.
+	client.SetLogger(panelLogger{token: c.Key})
+
 	client.SetBaseURL(c.APIHost)
 	// Check node type
 	c.NodeType = strings.ToLower(c.NodeType)
@@ -77,7 +78,9 @@ func New(c *conf.ApiConfig) (*Client, error) {
 		"node_id":   strconv.Itoa(c.NodeID),
 		"token":     c.Key,
 	})
+	poll, cancel := context.WithCancel(context.Background())
 	return &Client{
+		poll: poll, cancel: cancel,
 		client:    client,
 		Token:     c.Key,
 		APIHost:   c.APIHost,
@@ -88,3 +91,22 @@ func New(c *conf.ApiConfig) (*Client, error) {
 		AliveMap:  &AliveMap{},
 	}, nil
 }
+
+func (c *Client) StopPolling() {
+	if c.cancel != nil {
+		c.cancel()
+	}
+}
+
+type panelLogger struct{ token string }
+
+func (l panelLogger) message(f string, v ...any) string {
+	text := fmt.Sprintf(f, v...)
+	if l.token == "" {
+		return text
+	}
+	return strings.NewReplacer(url.QueryEscape(l.token), "[redacted]", l.token, "[redacted]").Replace(text)
+}
+func (l panelLogger) Errorf(f string, v ...any) { logrus.Error(l.message(f, v...)) }
+func (l panelLogger) Warnf(f string, v ...any)  { logrus.Warn(l.message(f, v...)) }
+func (l panelLogger) Debugf(f string, v ...any) { logrus.Debug(l.message(f, v...)) }

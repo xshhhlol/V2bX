@@ -13,59 +13,58 @@ import (
 func (p *Conf) Watch(filePath, xDnsPath string, sDnsPath string, reload func()) error {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
-		return fmt.Errorf("new watcher error: %s", err)
+		return fmt.Errorf("new watcher error: %w", err)
+	}
+	for _, path := range []string{filePath, xDnsPath, sDnsPath} {
+		if path == "" {
+			continue
+		}
+		if err := watcher.Add(path); err != nil {
+			watcher.Close()
+			return fmt.Errorf("watch %s: %w", path, err)
+		}
 	}
 	go func() {
-		var pre time.Time
 		defer watcher.Close()
+		var pre time.Time
+		var delayed <-chan time.Time
+		var name string
 		for {
 			select {
-			case e := <-watcher.Events:
-				if e.Has(fsnotify.Chmod) {
+			case e, ok := <-watcher.Events:
+				if !ok {
+					return
+				}
+				if e.Has(fsnotify.Chmod) || time.Since(pre) < 10*time.Second {
 					continue
 				}
-				if pre.Add(10 * time.Second).After(time.Now()) {
-					continue
-				}
+				name = e.Name
 				pre = time.Now()
-				go func() {
-					time.Sleep(5 * time.Second)
-					switch filepath.Base(strings.TrimSuffix(e.Name, "~")) {
-					case filepath.Base(xDnsPath), filepath.Base(sDnsPath):
-						log.Println("DNS file changed, reloading...")
-					default:
-						log.Println("config file changed, reloading...")
-					}
-					*p = *New()
-					err := p.LoadFromPath(filePath)
-					if err != nil {
-						log.Printf("reload config error: %s", err)
-					}
-					reload()
-					log.Println("reload config success")
-				}()
-			case err := <-watcher.Errors:
-				if err != nil {
-					log.Printf("File watcher error: %s", err)
+				delayed = time.After(5 * time.Second)
+			case <-delayed:
+				delayed = nil
+				switch filepath.Base(strings.TrimSuffix(name, "~")) {
+				case filepath.Base(xDnsPath), filepath.Base(sDnsPath):
+					log.Println("DNS file changed, reloading...")
+				default:
+					log.Println("config file changed, reloading...")
 				}
+				// Parse into a new configuration and serialize replacements.
+				// A partial write must never tear down running nodes.
+				next := New()
+				if err := next.LoadFromPath(filePath); err != nil {
+					log.Printf("reload config error: %s", err)
+					continue
+				}
+				*p = *next
+				reload()
+			case err, ok := <-watcher.Errors:
+				if !ok {
+					return
+				}
+				log.Printf("File watcher error: %s", err)
 			}
 		}
 	}()
-	err = watcher.Add(filePath)
-	if err != nil {
-		return fmt.Errorf("watch file error: %s", err)
-	}
-	if xDnsPath != "" {
-		err = watcher.Add(xDnsPath)
-		if err != nil {
-			return fmt.Errorf("watch dns file error: %s", err)
-		}
-	}
-	if sDnsPath != "" {
-		err = watcher.Add(sDnsPath)
-		if err != nil {
-			return fmt.Errorf("watch dns file error: %s", err)
-		}
-	}
 	return nil
 }

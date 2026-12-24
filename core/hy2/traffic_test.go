@@ -19,7 +19,7 @@ func TestHy2TrafficThresholdAndReload(t *testing.T) {
 		t.Fatalf("added %d users: %v", n, err)
 	}
 	u := p.Users[2222]
-	if ok, id := h.Auth.Authenticate(nil, u.Uuid, 0); !ok || id != u.Uuid {
+	if ok, id := hook.Authenticate(nil, u.Uuid, 0); !ok || id != u.Uuid {
 		t.Fatal("authentication failed")
 	}
 	hook.ReportMinTrafficBytes = 100
@@ -43,14 +43,15 @@ func TestHy2TrafficThresholdAndReload(t *testing.T) {
 	if err := h.DelUsers([]panel.UserInfo{u}, p.Tag, nil); err != nil {
 		t.Fatal(err)
 	}
-	if ok, _ := h.Auth.Authenticate(nil, u.Uuid, 0); ok {
+	if ok, _ := hook.Authenticate(nil, u.Uuid, 0); ok {
 		t.Fatal("deleted user authenticated")
 	}
 	p.Users = []panel.UserInfo{{Id: 5300, Uuid: u.Uuid}}
 	if _, err := h.AddUsers(p); err != nil {
 		t.Fatal(err)
 	}
-	check(false)
+	check(false, panel.UserTraffic{UID: u.Id, Upload: 500, Download: 500})
+	check(true, panel.UserTraffic{UID: u.Id, Upload: 500, Download: 500})
 	hook.LogTraffic(u.Uuid, 123, 321)
 	check(true, panel.UserTraffic{UID: 5300, Upload: 123, Download: 321})
 }

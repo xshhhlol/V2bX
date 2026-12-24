@@ -72,3 +72,31 @@ func TestConnCounterAccumulates(t *testing.T) {
 		t.Fatalf("got %d/%d bytes", up, down)
 	}
 }
+
+type waitGate struct{ entered, release chan struct{} }
+
+func (w waitGate) Wait(int64) { close(w.entered); <-w.release }
+
+func TestRateWaitPreservesCompletedIO(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	gate := waitGate{make(chan struct{}), make(chan struct{})}
+	var storage TrafficStorage
+	conn := NewLiveConnCounter(a, &storage, gate)
+	done := make(chan error, 1)
+	go func() { _, e := conn.Write([]byte("count me")); done <- e }()
+	var data [8]byte
+	if _, e := io.ReadFull(b, data[:]); e != nil {
+		t.Fatal(e)
+	}
+	<-gate.entered
+	_, down, ok := storage.TakeAbove(0, true)
+	close(gate.release)
+	if e := <-done; e != nil || !ok || down != 8 {
+		t.Fatal(down, ok, e)
+	}
+	if _, _, ok := storage.TakeAbove(0, true); ok {
+		t.Fatal("duplicate after wait")
+	}
+}

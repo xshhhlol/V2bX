@@ -48,6 +48,13 @@ jobs:
           commit=$(gh api "repos/XTLS/Xray-core/commits/$revision" --jq .sha)
           echo "Candidate: $revision ($commit)" >> "$GITHUB_STEP_SUMMARY"
           go get "github.com/xtls/xray-core@$commit"
+          # A candidate that requests Hy2's QUIC version already uses its HTTPStream API.
+          # Do not force that candidate back to the pinned Xray release's v0.63 revision.
+          quic_version=v0.65.1-0.20261109005002-2895f039137a
+          candidate_mod=$(go list -m -f '{{.GoMod}}' github.com/xtls/xray-core)
+          if grep -Fq "github.com/apernet/quic-go $quic_version" "$candidate_mod"; then
+            go mod edit -dropreplace="github.com/apernet/quic-go@$quic_version"
+          fi
           go mod tidy
       - name: Check configuration and dispatcher compatibility
         run: |

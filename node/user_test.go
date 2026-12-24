@@ -25,13 +25,16 @@ func TestPanelUserDiff(t *testing.T) {
 		{"unchanged", old, nil, nil},
 		{"other fields", []panel.UserInfo{other, b, c}, nil, nil},
 		{"reordered", []panel.UserInfo{c, a, b}, nil, nil},
-		{"speed change", []panel.UserInfo{a, faster, c}, []panel.UserInfo{b}, []panel.UserInfo{faster}},
+		{"speed change", []panel.UserInfo{a, faster, c}, nil, nil},
 		{"delete middle", []panel.UserInfo{a, c}, []panel.UserInfo{b}, nil},
 		{"append", append(slices.Clone(old), panel.UserInfo{Uuid: "four"}), nil, []panel.UserInfo{{Uuid: "four"}}},
 		{"empty", nil, old, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			del, add := compareUserList(old, tc.next)
+			del, add, limits := compareUserList(old, tc.next)
+			if (tc.name == "speed change" && !slices.Equal(limits, []panel.UserInfo{faster})) || (tc.name == "other fields" && !slices.Equal(limits, []panel.UserInfo{other})) {
+				t.Fatalf("missing quota update %v", limits)
+			}
 			if !slices.Equal(del, tc.del) || !slices.Equal(add, tc.add) {
 				t.Fatalf("deleted %v added %v", del, add)
 			}

@@ -46,7 +46,15 @@ func (c *Client) VisitRules(ctx context.Context, etag string) (*VisitRules, stri
 }
 
 func (c *Client) ReportVisits(ctx context.Context, visits []Visit) error {
-	r, err := c.client.R().SetContext(ctx).SetBody(visits).Post("/api/v1/server/UniProxy/visit")
+	batch, err := NewReportBatch(visits)
+	if err != nil {
+		return err
+	}
+	return c.ReportVisitBatch(ctx, batch)
+}
+
+func (c *Client) ReportVisitBatch(ctx context.Context, batch ReportBatch) error {
+	r, err := c.client.R().SetContext(ctx).SetHeader("Content-Type", "application/json").SetHeader("X-Report-ID", batch.ID).SetBody(batch.Body).Post("/api/v1/server/UniProxy/visit")
 	if err != nil {
 		return redactVisitError(err)
 	}

@@ -53,6 +53,7 @@ type Service[U comparable] struct {
 	userAccess        sync.RWMutex
 	userMap           map[[16]byte]U
 	passwordMap       map[U]string
+	sessions          map[U]map[*serverSession[U]]struct{}
 	congestionControl string
 	authTimeout       time.Duration
 	udpTimeout        time.Duration
@@ -106,9 +107,18 @@ func (s *Service[U]) UpdateUsers(userList []U, uuidList [][16]byte, passwordList
 		passwordMap[userList[index]] = passwordList[index]
 	}
 	s.userAccess.Lock()
+	var revoked []*serverSession[U]
+	for key, old := range s.userMap {
+		if next, ok := userMap[key]; !ok || next != old || s.passwordMap[old] != passwordMap[old] {
+			revoked = s.revokeLocked(old, revoked)
+		}
+	}
 	s.userMap = userMap
 	s.passwordMap = passwordMap
 	s.userAccess.Unlock()
+	for _, session := range revoked {
+		session.closeWithError(net.ErrClosed)
+	}
 }
 
 func (s *Service[U]) Start(conn net.PacketConn) error {
@@ -157,9 +167,9 @@ func (s *Service[U]) Start(conn net.PacketConn) error {
 }
 
 func (s *Service[U]) Close() error {
-	return common.Close(
-		s.quicListener,
-	)
+	err := common.Close(s.quicListener)
+	s.UpdateUsers(nil, nil, nil)
+	return err
 }
 
 func (s *Service[U]) handleConnection(connection *quic.Conn) {
@@ -171,6 +181,7 @@ func (s *Service[U]) handleConnection(connection *quic.Conn) {
 		connDone:   make(chan struct{}),
 		authDone:   make(chan struct{}),
 		udpConnMap: make(map[uint16]*udpPacketConn),
+		fragmentGC: serverFragmentGC{timeout: s.udpTimeout},
 	}
 	session.handle()
 }
@@ -187,6 +198,7 @@ type serverSession[U comparable] struct {
 	authUser   U
 	udpAccess  sync.RWMutex
 	udpConnMap map[uint16]*udpPacketConn
+	fragmentGC serverFragmentGC
 }
 
 func (s *serverSession[U]) handle() {
@@ -266,9 +278,7 @@ func (s *serverSession[U]) handleUniStream(stream *quic.ReceiveStream) error {
 			return E.New("authentication: multiple authentication requests")
 		default:
 		}
-		s.authUser = user
-		close(s.authDone)
-		return nil
+		return s.attachAccount(userUUID, user, password)
 	case CommandPacket:
 		select {
 		case <-s.connDone:
@@ -297,15 +307,7 @@ func (s *serverSession[U]) handleUniStream(stream *quic.ReceiveStream) error {
 		if err != nil {
 			return err
 		}
-		s.udpAccess.RLock()
-		udpConn, loaded := s.udpConnMap[sessionID]
-		s.udpAccess.RUnlock()
-		if loaded {
-			udpConn.closeWithError(E.New("remote closed"))
-			s.udpAccess.Lock()
-			delete(s.udpConnMap, sessionID)
-			s.udpAccess.Unlock()
-		}
+		s.dissociateUDP(sessionID)
 		return nil
 	default:
 		return E.New("unknown command ", command)
@@ -399,6 +401,17 @@ func (s *serverSession[U]) closeWithError(err error) {
 		s.connErr = err
 		close(s.connDone)
 	}
+	s.userAccess.Lock()
+	select {
+	case <-s.authDone:
+		peers := s.sessions[s.authUser]
+		delete(peers, s)
+		if len(peers) == 0 {
+			delete(s.sessions, s.authUser)
+		}
+	default:
+	}
+	s.userAccess.Unlock()
 	if E.IsClosedOrCanceled(err) {
 		s.logger.Debug(E.Cause(err, "connection failed"))
 	} else {

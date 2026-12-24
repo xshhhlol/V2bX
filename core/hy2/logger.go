@@ -12,8 +12,9 @@ import (
 )
 
 type serverLogger struct {
-	Tag    string
-	logger *zap.Logger
+	Tag              string
+	logger           *zap.Logger
+	sessionAdmission bool
 }
 
 var logLevelMap = map[string]zapcore.Level{
@@ -49,17 +50,26 @@ var logFormatMap = map[string]zapcore.EncoderConfig{
 func (l *serverLogger) checkLimit(addr net.Addr, uuid string) {
 	info, err := limiter.GetLimiter(l.Tag)
 	if err != nil {
-		l.logger.Panic("Get limiter error", zap.String("tag", l.Tag), zap.Error(err))
+		// Node shutdown can remove the limiter before late stream events.
+		return
 	}
 	key := format.UserTag(l.Tag, uuid)
 	_, reject := info.CheckLimit(key, extractIPFromAddr(addr), addr.Network() == "tcp", true)
+	// The real server checks the source during authentication. Request
+	// events only refresh its online record. Keep the old flag for direct
+	// callers that do not have a connection-bound traffic logger.
+	if l.sessionAdmission {
+		return
+	}
 	if v, ok := info.UserLimitInfo.Load(key); ok {
 		v.(*limiter.UserLimitInfo).OverLimit.Store(reject)
 	}
 }
 
 func (l *serverLogger) Connect(addr net.Addr, uuid string, tx uint64) {
-	l.checkLimit(addr, uuid)
+	if !l.sessionAdmission {
+		l.checkLimit(addr, uuid)
+	}
 	if entry := l.logger.Check(zap.InfoLevel, "client connected"); entry != nil {
 		entry.Write(zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.Uint64("tx", tx))
 	}

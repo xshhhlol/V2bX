@@ -113,12 +113,7 @@ func (b *Sing) AddUsers(p *core.AddUsersParams) (added int, err error) {
 	if err != nil {
 		return 0, err
 	}
-	if len(b.users.uidMap) == 0 && len(p.Users) > 0 {
-		b.users.uidMap = make(map[string]int, len(p.Users))
-	}
-	for i := range p.Users {
-		b.users.uidMap[p.Users[i].Uuid] = p.Users[i].Id
-	}
+	b.indexUsers(p)
 	return len(p.Users), err
 }
 
@@ -152,37 +147,152 @@ func (b *Sing) GetUserTraffic(tag, uuid string, reset bool) (up int64, down int6
 	return 0, 0
 }
 
+func (b *Sing) indexUsers(p *core.AddUsersParams) {
+	users := b.users.uidMap[p.Tag]
+	if users == nil && len(p.Users) > 0 {
+		users = make(map[string]int, len(p.Users))
+		b.users.uidMap[p.Tag] = users
+	}
+	for _, u := range p.Users {
+		users[u.Uuid] = u.Id
+	}
+}
+
+// Save counters under the original UID, even if the panel immediately reuses
+// the UUID. A deleted account cannot reach the normal threshold later.
+func (b *Sing) retireUsers(tag string, deleted []panel.UserInfo) {
+	v, _ := b.hookServer.counter.Load(tag)
+	tc, _ := v.(*counter.TrafficCounter)
+	users := b.users.uidMap[tag]
+	for _, u := range deleted {
+		uid := users[u.Uuid]
+		delete(users, u.Uuid)
+		if tc == nil {
+			continue
+		}
+		value, ok := tc.Counters.LoadAndDelete(u.Uuid)
+		if !ok || uid == 0 {
+			continue
+		}
+		up, down, ok := value.(*counter.TrafficStorage).TakeAbove(0, true)
+		if !ok {
+			continue
+		}
+		batch := b.users.retired[tag]
+		if batch == nil {
+			batch = make(map[int][2]int64)
+			b.users.retired[tag] = batch
+		}
+		n := batch[uid]
+		batch[uid] = [2]int64{n[0] + up, n[1] + down}
+	}
+}
+
 func (b *Sing) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic, error) {
-	trafficSlice := make([]panel.UserTraffic, 0)
-	hook := b.hookServer
-	b.users.mapLock.RLock()
-	defer b.users.mapLock.RUnlock()
-	if v, ok := hook.counter.Load(tag); ok {
-		c := v.(*counter.TrafficCounter)
-		minimum := b.nodeReportMinTrafficBytes[tag]
-		c.Counters.Range(func(key, value interface{}) bool {
-			uuid := key.(string)
-			traffic := value.(*counter.TrafficStorage)
-			if up, down, report := traffic.TakeAbove(minimum, reset); report {
-				uid := b.users.uidMap[uuid]
-				if uid == 0 {
-					c.Delete(uuid)
-					return true
+	return b.collectTraffic(tag, reset, false), nil
+}
+
+func (b *Sing) DrainUserTraffic(tag string) []panel.UserTraffic {
+	// Retire authenticated sessions first. They may still have active streams
+	// when the node is removed, even if no account list update was received.
+	if b.box != nil {
+		if in, ok := b.box.Inbound().Get(tag); ok {
+			switch handler := in.(type) {
+			case *anytls.Inbound, *tuic.Inbound:
+				b.users.mapLock.RLock()
+				names := make([]string, 0, len(b.users.uidMap[tag]))
+				for name := range b.users.uidMap[tag] {
+					names = append(names, name)
 				}
-				trafficSlice = append(trafficSlice, panel.UserTraffic{
-					UID:      uid,
-					Upload:   up,
-					Download: down,
-				})
+				b.users.mapLock.RUnlock()
+				_ = handler.(UserDeleter).DelUsers(names)
+			}
+		}
+	}
+	return b.collectTraffic(tag, true, true)
+}
+
+func (b *Sing) collectTraffic(tag string, reset, drain bool) []panel.UserTraffic {
+	b.users.mapLock.Lock()
+	defer b.users.mapLock.Unlock()
+	users := b.users.uidMap[tag]
+	retired := b.users.retired[tag]
+	var result []panel.UserTraffic
+	for id, n := range retired {
+		result = append(result, panel.UserTraffic{UID: id, Upload: n[0], Download: n[1]})
+	}
+	if reset {
+		delete(b.users.retired, tag)
+	}
+	if v, ok := b.hookServer.counter.Load(tag); ok {
+		minimum := b.nodeReportMinTrafficBytes[tag]
+		if drain {
+			minimum = 0
+		}
+		v.(*counter.TrafficCounter).Counters.Range(func(key, value any) bool {
+			uid := users[key.(string)]
+			if uid == 0 {
+				return true
+			}
+			up, down, report := value.(*counter.TrafficStorage).TakeAbove(minimum, reset)
+			if report {
+				result = append(result, panel.UserTraffic{UID: uid, Upload: up, Download: down})
 			}
 			return true
 		})
-		if len(trafficSlice) == 0 {
-			return nil, nil
-		}
-		return trafficSlice, nil
 	}
-	return nil, nil
+	return result
+}
+
+type anyTLSBatch interface {
+	ApplyUsers([]string, []option.AnyTLSUser) error
+}
+type tuicBatch interface {
+	ApplyUsers([]string, []option.TUICUser, []int) error
+}
+
+func (b *Sing) ApplyUsers(p *core.AddUsersParams, deleted []panel.UserInfo) error {
+	if len(deleted) == 0 || len(p.Users) == 0 || (p.Type != "anytls" && p.Type != "tuic") {
+		return core.ApplyUsersSequentially(b, p, deleted)
+	}
+	in, ok := b.box.Inbound().Get(p.Tag)
+	if !ok {
+		return errors.New("inbound not found")
+	}
+	// Older published sing-box_mod builds only provide AddUsers/DelUsers.
+	a, aok := in.(anyTLSBatch)
+	t, tok := in.(tuicBatch)
+	if !aok && !tok {
+		return core.ApplyUsersSequentially(b, p, deleted)
+	}
+	names := make([]string, len(deleted))
+	for i, u := range deleted {
+		names[i] = u.Uuid
+	}
+	b.users.mapLock.Lock()
+	defer b.users.mapLock.Unlock()
+	if aok {
+		users := make([]option.AnyTLSUser, len(p.Users))
+		for i, u := range p.Users {
+			users[i] = option.AnyTLSUser{Name: u.Uuid, Password: u.Uuid}
+		}
+		if err := a.ApplyUsers(names, users); err != nil {
+			return err
+		}
+	} else {
+		users := make([]option.TUICUser, len(p.Users))
+		ids := make([]int, len(users))
+		for i, u := range p.Users {
+			users[i] = option.TUICUser{Name: u.Uuid, UUID: u.Uuid, Password: u.Uuid}
+			ids[i] = u.Id
+		}
+		if err := t.ApplyUsers(names, users, ids); err != nil {
+			return err
+		}
+	}
+	b.retireUsers(p.Tag, deleted)
+	b.indexUsers(p)
+	return nil
 }
 
 type UserDeleter interface {
@@ -216,18 +326,12 @@ func (b *Sing) DelUsers(users []panel.UserInfo, tag string, info *panel.NodeInfo
 	uuids := make([]string, len(users))
 	b.users.mapLock.Lock()
 	defer b.users.mapLock.Unlock()
-	v, _ := b.hookServer.counter.Load(tag)
-	c, _ := v.(*counter.TrafficCounter)
 	for i := range users {
-		if c != nil {
-			c.Delete(users[i].Uuid)
-		}
-		delete(b.users.uidMap, users[i].Uuid)
 		uuids[i] = users[i].Uuid
 	}
-	err := del.DelUsers(uuids)
-	if err != nil {
+	if err := del.DelUsers(uuids); err != nil {
 		return err
 	}
+	b.retireUsers(tag, users)
 	return nil
 }

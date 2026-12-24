@@ -250,7 +250,7 @@ func TestHy2PanelAudit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stream, err := outbound.TCP("127.0.0.1:1"); err == nil {
+	if stream, err := outbound.TCP(&server.RequestInfo{AuthID: user}, "127.0.0.1:1"); err == nil {
 		stream.Close()
 		t.Fatal("panel audit wrapper bypassed the local ACL")
 	}

@@ -136,22 +136,32 @@ type udpPacketConn struct {
 	onDestroy       func()
 	readWaitOptions N.ReadWaitOptions
 	readDeadline    pipe.Deadline
+
+	serverInputAccess sync.Mutex
+	serverRouted      bool
+	serverGC          *serverFragmentGC
+	serverMTU         atomic.Int32
 }
 
 func newUDPPacketConn(ctx context.Context, quicConn *quic.Conn, udpStream bool, isServer bool, onDestroy func()) *udpPacketConn {
 	ctx, cancel := context.WithCancelCause(ctx)
-	return &udpPacketConn{
+	conn := &udpPacketConn{
 		ctx:          ctx,
 		cancel:       cancel,
 		quicConn:     quicConn,
 		data:         make(chan *udpMessage, 64),
 		udpStream:    udpStream,
 		isServer:     isServer,
-		defragger:    newUDPDefragger(),
 		onDestroy:    onDestroy,
 		udpMTU:       1200 - 3,
 		readDeadline: pipe.MakeDeadline(),
 	}
+	if isServer {
+		conn.serverMTU.Store(int32(conn.udpMTU))
+	} else {
+		conn.defragger = newUDPDefragger()
+	}
+	return conn
 }
 
 func (c *udpPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
@@ -203,6 +213,10 @@ func (c *udpPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr)
 		return E.New("fqdn too long")
 	}
 	packetId := uint16(c.packetId.Add(1) % math.MaxUint16)
+	if c.isServer {
+		// WritePacket owns buffer until the last fragment or retry returns.
+		return c.writeServerPacket(packetId, buffer.Bytes(), destination, c.sendServerFrame)
+	}
 	message := allocMessage()
 	*message = udpMessage{
 		sessionID:     c.sessionID,
@@ -246,6 +260,13 @@ func (c *udpPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 		return 0, E.New("fqdn too long")
 	}
 	packetId := uint16(c.packetId.Add(1) % math.MaxUint16)
+	if c.isServer {
+		// WriteTo borrows the caller's bytes and never releases them.
+		if err = c.writeServerPacket(packetId, p, destination, c.sendServerFrame); err != nil {
+			return 0, err
+		}
+		return len(p), nil
+	}
 	message := allocMessage()
 	*message = udpMessage{
 		sessionID:     c.sessionID,
@@ -279,6 +300,10 @@ func (c *udpPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 }
 
 func (c *udpPacketConn) inputPacket(message *udpMessage) {
+	if c.isServer {
+		c.inputServerPacket(message)
+		return
+	}
 	if message.fragmentTotal <= 1 {
 		select {
 		case c.data <- message:
@@ -346,7 +371,9 @@ func (c *udpPacketConn) Close() error {
 
 func (c *udpPacketConn) closeWithError(err error) {
 	c.cancel(err)
-	if !c.isServer {
+	if c.isServer {
+		c.releaseServerPackets()
+	} else {
 		buffer := buf.NewSize(4)
 		defer buffer.Release()
 		buffer.WriteByte(Version)
@@ -395,9 +422,10 @@ func newUDPDefragger() *udpDefragger {
 }
 
 type packetItem struct {
-	access   sync.Mutex
-	messages []*udpMessage
-	count    uint8
+	serverExpires int64 // LRU expiry in Unix seconds, under serverInputAccess
+	access        sync.Mutex
+	messages      []*udpMessage
+	count         uint8
 }
 
 func (d *udpDefragger) feed(m *udpMessage) *udpMessage {

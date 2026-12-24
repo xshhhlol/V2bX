@@ -515,6 +515,12 @@ func (b *Sing) DelNode(tag string) error {
 	if err != nil {
 		return fmt.Errorf("delete inbound error: %s", err)
 	}
+	b.users.mapLock.Lock()
+	delete(b.users.uidMap, tag)
+	delete(b.users.retired, tag)
+	delete(b.nodeReportMinTrafficBytes, tag)
+	b.hookServer.counter.Delete(tag)
+	b.users.mapLock.Unlock()
 	return b.frontends.Remove(tag)
 }
 

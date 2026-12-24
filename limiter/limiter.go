@@ -26,8 +26,8 @@ type Limiter struct {
 	visits        atomic.Pointer[VisitMonitor]
 	rules         atomic.Pointer[auditRules]
 	SpeedLimit    int
-	UserOnlineIP  *sync.Map      // Key: TagUUID, value: {Key: Ip, value: Uid}
-	OldUserOnline *sync.Map      // Key: Ip, value: Uid
+	UserOnlineIP  *sync.Map      // Key: TagUUID, value: {Key: (UID, IP)}
+	OldUserOnline *sync.Map      // Key: (UID, IP)
 	UUIDtoUID     map[string]int // Key: UUID, value: Uid
 	UserLimitInfo *sync.Map      // Key: TagUUID value: UserLimitInfo
 	SpeedLimiter  *sync.Map      // key: TagUUID, value: *ratelimit.Bucket
@@ -45,7 +45,8 @@ type UserLimitInfo struct {
 	ExpireTime        int64
 	OverLimit         atomic.Bool
 	// Serializes bucket creation, IP admission and dynamic limits for this user.
-	mu sync.Mutex
+	mu   sync.Mutex
+	live atomic.Pointer[liveRate]
 }
 
 func AddLimiter(tag string, l *conf.LimitConfig, users []panel.UserInfo, aliveList map[int]int) *Limiter {
@@ -100,7 +101,8 @@ func (l *Limiter) UpdateUser(tag string, added []panel.UserInfo, deleted []panel
 		l.UserOnlineIP.Delete(key)
 		l.SpeedLimiter.Delete(key)
 		delete(l.UUIDtoUID, deleted[i].Uuid)
-		delete(l.AliveList, deleted[i].Id)
+		// The next panel snapshot owns the global online counts. Do not
+		// erase them when this UID merely rotates its local credential.
 	}
 	l.addUsers(tag, added)
 }
@@ -118,6 +120,7 @@ func (l *Limiter) UpdateDynamicSpeedLimit(tag, uuid string, limit int, expire ti
 	defer u.mu.Unlock()
 	u.DynamicSpeedLimit = limit
 	u.ExpireTime = expire.Unix()
+	l.refreshRate(key, u)
 	return nil
 }
 
@@ -132,35 +135,90 @@ func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, noSSUDP bool
 	u.mu.Lock()
 	defer u.mu.Unlock()
 
-	userLimit := determineSpeedLimit(u.SpeedLimit, u.DynamicSpeedLimit)
-	if u.ExpireTime != 0 && u.ExpireTime < time.Now().Unix() {
-		userLimit = u.SpeedLimit
-		if u.SpeedLimit != 0 {
-			u.DynamicSpeedLimit = 0
-			u.ExpireTime = 0
-		} else {
-			l.UserLimitInfo.CompareAndDelete(taguuid, u)
-		}
-	}
 	if noSSUDP && !l.recordIP(taguuid, strings.TrimPrefix(ip, "::ffff:"), u) {
 		return nil, true
 	}
+	return l.refreshRate(taguuid, u), false
+}
 
-	limit := int64(determineSpeedLimit(l.SpeedLimit, userLimit)) * 1000000 / 8
-	if limit <= 0 {
-		return nil, false
+// Reuse the same limit object for all live streams of this credential.
+// A dynamic limit expires even when no new stream is opened.
+type liveRate struct {
+	current, base *ratelimit.Bucket
+	expires       int64
+}
+
+func (u *UserLimitInfo) Wait(n int64) {
+	rate := u.live.Load()
+	if rate == nil {
+		return
 	}
-	// The bucket's capacity is exactly the configured bytes per second.
-	// Do not refill it on reconnect, or reuse it after a rate change.
-	if v, ok := l.SpeedLimiter.Load(taguuid); ok {
-		bucket := v.(*ratelimit.Bucket)
-		if bucket.Capacity() == limit {
-			return bucket, false
+	bucket := rate.current
+	if rate.expires != 0 && time.Now().Unix() >= rate.expires {
+		bucket = rate.base
+	}
+	if bucket != nil {
+		bucket.Wait(n)
+	}
+}
+
+func (l *Limiter) refreshRate(taguuid string, u *UserLimitInfo) *ratelimit.Bucket {
+	previous := u.live.Load()
+	if u.ExpireTime != 0 && time.Now().Unix() >= u.ExpireTime {
+		u.DynamicSpeedLimit, u.ExpireTime = 0, 0
+	}
+	base := int64(determineSpeedLimit(l.SpeedLimit, u.SpeedLimit)) * 125000
+	speed := int64(determineSpeedLimit(l.SpeedLimit, determineSpeedLimit(u.SpeedLimit, u.DynamicSpeedLimit))) * 125000
+	if speed <= 0 {
+		if previous != nil {
+			u.live.Store(nil)
+			l.SpeedLimiter.Delete(taguuid)
+		}
+		return nil
+	}
+	if previous != nil && previous.current.Capacity() == speed && previous.expires == u.ExpireTime &&
+		((previous.base == nil && base == 0) || (previous.base != nil && previous.base.Capacity() == base)) {
+		return previous.current
+	}
+	bucket := func(n int64) *ratelimit.Bucket {
+		if n <= 0 {
+			return nil
+		}
+		if previous != nil {
+			if previous.current.Capacity() == n {
+				return previous.current
+			}
+			if previous.base != nil && previous.base.Capacity() == n {
+				return previous.base
+			}
+		}
+		return ratelimit.NewBucketWithQuantum(time.Second, n, n)
+	}
+	current := bucket(speed)
+	normal := current
+	if base != speed {
+		normal = bucket(base)
+	}
+	u.live.Store(&liveRate{current: current, base: normal, expires: u.ExpireTime})
+	l.SpeedLimiter.Store(taguuid, current)
+	return current
+}
+
+// Quota changes leave the authentication table and IP history intact.
+func (l *Limiter) UpdateLimits(tag string, changed []panel.UserInfo) {
+	l.stateMu.Lock()
+	defer l.stateMu.Unlock()
+	for _, change := range changed {
+		key := format.UserTag(tag, change.Uuid)
+		if v, ok := l.UserLimitInfo.Load(key); ok {
+			u := v.(*UserLimitInfo)
+			u.DeviceLimit = change.DeviceLimit
+			if u.SpeedLimit != change.SpeedLimit {
+				u.SpeedLimit = change.SpeedLimit
+				l.refreshRate(key, u)
+			}
 		}
 	}
-	bucket := ratelimit.NewBucketWithQuantum(time.Second, limit, limit)
-	l.SpeedLimiter.Store(taguuid, bucket)
-	return bucket, false
 }
 
 // recordIP runs with stateMu held for reading and the user's mutex held.
@@ -173,11 +231,8 @@ func (l *Limiter) recordIP(taguuid, ip string, u *UserLimitInfo) bool {
 			return true
 		}
 	}
-	if previous, ok := l.OldUserOnline.Load(ip); ok {
-		if previous.(int) == u.UID {
-			l.OldUserOnline.Delete(ip)
-		}
-	} else if u.DeviceLimit > 0 && u.DeviceLimit <= l.AliveList[u.UID] {
+	key := panel.OnlineUser{UID: u.UID, IP: ip}
+	if _, previous := l.OldUserOnline.LoadAndDelete(key); !previous && u.DeviceLimit > 0 && u.DeviceLimit <= l.AliveList[u.UID] {
 		return false
 	}
 	if ips == nil {
@@ -198,7 +253,7 @@ func (l *Limiter) GetOnlineDevice() (*[]panel.OnlineUser, error) {
 		ipMap.Range(func(key, value interface{}) bool {
 			uid := value.(int)
 			ip := key.(string)
-			l.OldUserOnline.Store(ip, uid)
+			l.OldUserOnline.Store(panel.OnlineUser{UID: uid, IP: ip}, struct{}{})
 			onlineUser = append(onlineUser, panel.OnlineUser{UID: uid, IP: ip})
 			return true
 		})

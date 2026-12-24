@@ -49,8 +49,12 @@ jobs:
         run: |
           python3 -m unittest discover -s common/externalweb -p '*_test.py'
           go test -race github.com/sagernet/sing-vmess -timeout 120s
+          # ./... skips the two nested modules. Use the same replacements as the server binary.
+          go test -race -mod=readonly github.com/sagernet/sing-quic github.com/sagernet/sing-quic/{tuic,congestion_meta1,congestion_meta2} -timeout 120s
+          go test -race -mod=readonly github.com/apernet/hysteria/core/v2/server github.com/apernet/hysteria/core/v2/internal/{congestion/bbr,frag,protocol} -timeout 120s
+          go test -race -mod=readonly github.com/apernet/hysteria/core/v2/internal/integration_tests -run '^TestClientServer(RequestInfo|TrafficLoggerUDP)$' -timeout 90s
           go test -race -tags "sing xray with_quic with_grpc with_utls with_wireguard with_acme with_gvisor" ./core/sing ./common/externalweb ./common/port80 ./common/webpage -timeout 120s
-          go test -race -tags "sing xray hysteria2 with_quic with_grpc with_utls with_wireguard with_acme with_gvisor" ./api/panel ./limiter ./core/hy2 ./node -run 'Test(PanelAudit|Hy2.*Audit|Audit|DestinationCache|IndexedAudit|XrayRAudit)' -timeout 120s
+          go test -race -tags "sing xray hysteria2 with_quic with_grpc with_utls with_wireguard with_acme with_gvisor" ./api/panel ./limiter ./core/hy2 ./node -run '^Test(PanelAudit|Hy2|Audit|DestinationCache|IndexedAudit|XrayRAudit)' -timeout 120s
           go test -race -tags xray ./core/xray ./core/xray/app/dispatcher ./conf -run '^TestX(HTTPValidation|ray.*)$' -timeout 60s
           # Pinned upstream Xray has races in TLS hot reload and its XHTTP client.
           # Exercise actual H3 sessions separately; keep the regression test intact.

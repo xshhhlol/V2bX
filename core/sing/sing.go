@@ -39,7 +39,8 @@ type Sing struct {
 }
 
 type UserMap struct {
-	uidMap  map[string]int
+	uidMap  map[string]map[string]int
+	retired map[string]map[int][2]int64
 	mapLock sync.RWMutex
 }
 
@@ -99,7 +100,8 @@ func New(c *conf.CoreConfig) (vCore.Core, error) {
 		router:     b.Router(),
 		logFactory: b.LogFactory(),
 		users: &UserMap{
-			uidMap: make(map[string]int),
+			uidMap:  make(map[string]map[string]int),
+			retired: make(map[string]map[int][2]int64),
 		},
 		nodeReportMinTrafficBytes: make(map[string]int64),
 	}, nil

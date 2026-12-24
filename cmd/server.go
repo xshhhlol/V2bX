@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"sync"
 	"syscall"
 
 	"github.com/InazumaV/V2bX/conf"
@@ -58,8 +59,9 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		f, err := os.OpenFile(c.LogConfig.Output, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 		if err != nil {
 			log.WithField("err", err).Error("Open log file failed, using stdout instead")
+		} else {
+			log.SetOutput(f)
 		}
-		log.SetOutput(f)
 	}
 	limiter.Init()
 	log.Info("Start V2bX...")
@@ -73,9 +75,22 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		log.WithField("err", err).Error("Start core failed")
 		return
 	}
-	defer vc.Close()
 	log.Info("Core ", vc.Type(), " started")
 	nodes := node.New()
+	var lifecycle sync.Mutex
+	var stopping bool
+	shutdown := func() {
+		nodes.Close()
+		if vc != nil {
+			if e := vc.Close(); e != nil {
+				log.WithError(e).Error("Close core failed")
+			}
+			vc = nil
+		}
+	}
+	// Close the current core, including after a file reload. Controllers
+	// must collect their last counters before listeners are discarded.
+	defer func() { lifecycle.Lock(); defer lifecycle.Unlock(); stopping = true; shutdown() }()
 	err = nodes.Start(c.NodeConfig, vc)
 	if err != nil {
 		log.WithField("err", err).Error("Run nodes failed")
@@ -86,26 +101,26 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	sdns := os.Getenv("SING_DNS_PATH")
 	if watch {
 		err = c.Watch(config, xdns, sdns, func() {
-			nodes.Close()
-			err = vc.Close()
-			if err != nil {
-				log.WithField("err", err).Error("Restart node failed")
+			lifecycle.Lock()
+			defer lifecycle.Unlock()
+			if stopping {
 				return
 			}
-			vc, err = vCore.NewCore(c.CoresConfig)
-			if err != nil {
-				log.WithField("err", err).Error("New core failed")
+			next, e := vCore.NewCore(c.CoresConfig)
+			if e != nil {
+				log.WithError(e).Error("New core failed")
 				return
 			}
-			err = vc.Start()
-			if err != nil {
-				log.WithField("err", err).Error("Start core failed")
+			shutdown()
+			vc = next
+			if e = vc.Start(); e != nil {
+				log.WithError(e).Error("Start core failed")
+				shutdown()
 				return
 			}
-			log.Info("Core ", vc.Type(), " restarted")
-			err = nodes.Start(c.NodeConfig, vc)
-			if err != nil {
-				log.WithField("err", err).Error("Run nodes failed")
+			if e = nodes.Start(c.NodeConfig, vc); e != nil {
+				log.WithError(e).Error("Run nodes failed")
+				shutdown()
 				return
 			}
 			log.Info("Nodes restarted")
@@ -122,6 +137,7 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	{
 		osSignals := make(chan os.Signal, 1)
 		signal.Notify(osSignals, syscall.SIGINT, syscall.SIGTERM)
+		defer signal.Stop(osSignals)
 		<-osSignals
 	}
 }

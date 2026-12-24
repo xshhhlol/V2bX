@@ -20,14 +20,26 @@ type ConnCounter struct {
 }
 
 func NewConnCounter(conn net.Conn, s *TrafficStorage) net.Conn {
+	return NewLiveConnCounter(conn, s, nil)
+}
+
+// Keep the normal extended I/O and zero-copy callbacks. The limiter points
+// to a live per-user rate so a quota change does not require reconnecting.
+func NewLiveConnCounter(conn net.Conn, s *TrafficStorage, limit interface{ Wait(int64) }) net.Conn {
 	return &ConnCounter{
 		ExtendedConn: bufio.NewExtendedConn(conn),
 		storage:      s,
 		readFunc: func(n int64) {
 			s.UpCounter.Add(n)
+			if limit != nil {
+				limit.Wait(n)
+			}
 		},
 		writeFunc: func(n int64) {
 			s.DownCounter.Add(n)
+			if limit != nil {
+				limit.Wait(n)
+			}
 		},
 	}
 }
@@ -35,7 +47,7 @@ func NewConnCounter(conn net.Conn, s *TrafficStorage) net.Conn {
 func (c *ConnCounter) Read(b []byte) (n int, err error) {
 	n, err = c.ExtendedConn.Read(b)
 	if n > 0 {
-		c.storage.UpCounter.Add(int64(n))
+		c.readFunc(int64(n))
 	}
 	return
 }
@@ -43,7 +55,7 @@ func (c *ConnCounter) Read(b []byte) (n int, err error) {
 func (c *ConnCounter) Write(b []byte) (n int, err error) {
 	n, err = c.ExtendedConn.Write(b)
 	if n > 0 {
-		c.storage.DownCounter.Add(int64(n))
+		c.writeFunc(int64(n))
 	}
 	return
 }
@@ -54,7 +66,7 @@ func (c *ConnCounter) ReadBuffer(buffer *buf.Buffer) error {
 		return err
 	}
 	if buffer.Len() > 0 {
-		c.storage.UpCounter.Add(int64(buffer.Len()))
+		c.readFunc(int64(buffer.Len()))
 	}
 	return nil
 }
@@ -66,7 +78,7 @@ func (c *ConnCounter) WriteBuffer(buffer *buf.Buffer) error {
 		return err
 	}
 	if dataLen > 0 {
-		c.storage.DownCounter.Add(dataLen)
+		c.writeFunc(dataLen)
 	}
 	return nil
 }

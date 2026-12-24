@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apernet/quic-go"
@@ -130,8 +131,14 @@ func (s *serverImpl) handleClient(conn *quic.Conn) {
 	}
 	err := h3s.ServeQUICConn(conn)
 	// If the client is authenticated, we need to log the disconnect event
-	if handler.authenticated {
-		if tl := s.config.TrafficLogger; tl != nil {
+	handler.authMutex.Lock()
+	handler.closed = true
+	handler.authMutex.Unlock()
+	if handler.authenticated.Load() {
+		if handler.release != nil {
+			handler.release()
+		}
+		if tl := handler.traffic; tl != nil {
 			tl.LogOnlineState(handler.authID, false)
 		}
 		if el := s.config.EventLogger; el != nil {
@@ -145,7 +152,11 @@ type h3sHandler struct {
 	config *Config
 	conn   *quic.Conn
 
-	authenticated bool
+	authenticated atomic.Bool
+	closed        bool
+	traffic       TrafficLogger
+	tcpRate       TCPRateLimiter
+	release       func()
 	authMutex     sync.Mutex
 	authID        string
 	connID        uint32 // a random id for dump streams
@@ -165,7 +176,10 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost && r.Host == protocol.URLHost && r.URL.Path == protocol.URLPath {
 		h.authMutex.Lock()
 		defer h.authMutex.Unlock()
-		if h.authenticated {
+		if h.closed {
+			return
+		}
+		if h.authenticated.Load() {
 			// Already authenticated
 			protocol.AuthResponseToHeader(w.Header(), protocol.AuthResponse{
 				UDPEnabled: !h.config.DisableUDP,
@@ -177,11 +191,27 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		authReq := protocol.AuthRequestFromHeader(r.Header)
 		actualTx := authReq.Rx
-		ok, id := h.config.Authenticator.Authenticate(h.conn.RemoteAddr(), authReq.Auth, actualTx)
+		var ok bool
+		var id string
+		h.traffic = h.config.TrafficLogger
+		if auth, scoped := h.config.Authenticator.(SessionAuthenticator); scoped {
+			session := auth.AuthenticateSession(h.conn.RemoteAddr(), authReq.Auth, actualTx, func() {
+				_ = h.conn.CloseWithError(closeErrCodeTrafficLimitReached, "")
+			})
+			if session != nil {
+				ok, id, h.release = true, session.ID, session.Release
+				h.tcpRate = session.TCPRate
+				if session.TrafficLogger != nil {
+					h.traffic = session.TrafficLogger
+				}
+			}
+		} else {
+			ok, id = h.config.Authenticator.Authenticate(h.conn.RemoteAddr(), authReq.Auth, actualTx)
+		}
 		if ok {
-			// Set authenticated flag
-			h.authenticated = true
+			// Publish the ID and connection-bound logger together to TCP streams.
 			h.authID = id
+			h.authenticated.Store(true)
 			if h.config.IgnoreClientBandwidth {
 				// Ignore client bandwidth and use the configured congestion controller.
 				congestion.UseConfigured(h.conn, h.config.CongestionConfig.Type, h.config.CongestionConfig.BBRProfile)
@@ -208,7 +238,7 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			})
 			w.WriteHeader(protocol.StatusAuthOK)
 			// Call event logger
-			if tl := h.config.TrafficLogger; tl != nil {
+			if tl := h.traffic; tl != nil {
 				tl.LogOnlineState(id, true)
 			}
 			if el := h.config.EventLogger; el != nil {
@@ -220,7 +250,15 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if !h.config.DisableUDP {
 				go func() {
 					sm := newUDPSessionManager(
-						&udpIOImpl{h.conn, id, h.config.TrafficLogger, h.config.RequestHook, h.config.Outbound, h.config.RequestScope},
+						&udpIOImpl{
+							Conn:          h.conn,
+							AuthID:        id,
+							TrafficLogger: h.traffic,
+							RequestHook:   h.config.RequestHook,
+							Outbound:      h.config.Outbound,
+							RequestInfo:   &RequestInfo{AuthID: id, ClientAddr: h.conn.RemoteAddr()},
+							RequestScope:  h.config.RequestScope,
+						},
 						&udpEventLoggerImpl{h.conn, id, h.config.EventLogger},
 						h.config.UDPIdleTimeout,
 					)
@@ -239,7 +277,7 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *h3sHandler) ProxyStreamHijacker(ft http3.FrameType, stream *quic.Stream, err error) (bool, error) {
-	if err != nil || !h.authenticated {
+	if err != nil || !h.authenticated.Load() {
 		return false, nil
 	}
 
@@ -260,7 +298,7 @@ func (h *h3sHandler) ProxyStreamHijacker(ft http3.FrameType, stream *quic.Stream
 }
 
 func (h *h3sHandler) handleTCPRequest(stream *utils.QStream) {
-	trafficLogger := h.config.TrafficLogger
+	trafficLogger := h.traffic
 	streamStats := &StreamStats{
 		AuthID:      h.authID,
 		ConnID:      h.connID,
@@ -283,9 +321,10 @@ func (h *h3sHandler) handleTCPRequest(stream *utils.QStream) {
 		return
 	}
 	streamStats.ReqAddr.Store(reqAddr)
+	info := &RequestInfo{AuthID: h.authID, ClientAddr: h.conn.RemoteAddr()}
 	hook, outbound := h.config.RequestHook, h.config.Outbound
 	if scope := h.config.RequestScope; scope != nil {
-		hook, outbound = scope(h.authID, h.conn.RemoteAddr(), hook, outbound)
+		hook, outbound = scope(info.AuthID, info.ClientAddr, hook, outbound)
 	}
 	// Call the hook if set
 	var putback []byte
@@ -312,7 +351,7 @@ func (h *h3sHandler) handleTCPRequest(stream *utils.QStream) {
 	}
 	// Dial target
 	streamStats.State.Store(StreamStateConnecting)
-	tConn, err := outbound.TCP(reqAddr)
+	tConn, err := outbound.TCP(info, reqAddr)
 	if err != nil {
 		if !hooked {
 			_ = protocol.WriteTCPResponse(stream, false, err.Error())
@@ -328,17 +367,16 @@ func (h *h3sHandler) handleTCPRequest(stream *utils.QStream) {
 		_ = protocol.WriteTCPResponse(stream, true, "Connected")
 	}
 	streamStats.State.Store(StreamStateEstablished)
-	// Put back the data if the hook requested
 	if len(putback) > 0 {
-		n, _ := tConn.Write(putback)
-		streamStats.Tx.Add(uint64(n))
+		err = writeTCPPrefix(h.conn.Context(), tConn, putback, streamStats, trafficLogger, h.tcpRate)
 	}
-	// Start proxying
-	if trafficLogger != nil {
-		err = copyTwoWayEx(h.authID, stream, tConn, trafficLogger, streamStats)
-	} else {
-		// Use the fast path if no traffic logger is set
-		err = copyTwoWay(stream, tConn)
+	if err == nil {
+		if trafficLogger != nil {
+			err = copyTwoWayEx(h.authID, stream, tConn, trafficLogger, streamStats, h.tcpRate)
+		} else {
+			// Use the fast path if no traffic logger is set
+			err = copyTwoWay(stream, tConn)
+		}
 	}
 	if h.config.EventLogger != nil {
 		h.config.EventLogger.TCPError(h.conn.RemoteAddr(), h.authID, reqAddr, err)
@@ -368,15 +406,21 @@ type udpIOImpl struct {
 	TrafficLogger TrafficLogger
 	RequestHook   RequestHook
 	Outbound      Outbound
+	RequestInfo   *RequestInfo
 	RequestScope  func(string, net.Addr, RequestHook, Outbound) (RequestHook, Outbound)
+
+	lastAddr string // Address of the last message received
 }
 
+// Each UDP association has its own audit state. Only the receive loop
+// caches the last decoded address, it never belongs to an association.
 func (io *udpIOImpl) sessionIO() udpIO {
 	if io.RequestScope == nil {
 		return io
 	}
 	s := *io
-	s.RequestHook, s.Outbound = io.RequestScope(io.AuthID, io.Conn.RemoteAddr(), io.RequestHook, io.Outbound)
+	s.lastAddr = ""
+	s.RequestHook, s.Outbound = io.RequestScope(io.RequestInfo.AuthID, io.RequestInfo.ClientAddr, io.RequestHook, io.Outbound)
 	return &s
 }
 
@@ -387,11 +431,12 @@ func (io *udpIOImpl) ReceiveMessage() (*protocol.UDPMessage, error) {
 			// Connection error, this will stop the session manager
 			return nil, err
 		}
-		udpMsg, err := protocol.ParseUDPMessage(msg)
+		udpMsg, err := protocol.ParseUDPMessageReuseAddr(msg, io.lastAddr)
 		if err != nil {
 			// Invalid message, this is fine - just wait for the next
 			continue
 		}
+		io.lastAddr = udpMsg.Addr
 		if io.TrafficLogger != nil {
 			ok := io.TrafficLogger.LogTraffic(io.AuthID, uint64(len(udpMsg.Data)), 0)
 			if !ok {
@@ -405,18 +450,20 @@ func (io *udpIOImpl) ReceiveMessage() (*protocol.UDPMessage, error) {
 }
 
 func (io *udpIOImpl) SendMessage(buf []byte, msg *protocol.UDPMessage) error {
-	if io.TrafficLogger != nil {
+	msgN := msg.Serialize(buf)
+	if msgN < 0 {
+		// No datagram will be sent. Do not bill a local serialization drop.
+		return nil
+	}
+	// sendMessageAutoFrag always tries the original datagram first. The
+	// fragments emitted after a QUIC size error are the same payload, already
+	// accounted for and checked against the user's limit on the first attempt.
+	if io.TrafficLogger != nil && msg.FragCount == 1 {
 		ok := io.TrafficLogger.LogTraffic(io.AuthID, 0, uint64(len(msg.Data)))
 		if !ok {
-			// TrafficLogger requested to disconnect the client
 			_ = io.Conn.CloseWithError(closeErrCodeTrafficLimitReached, "")
 			return errDisconnect
 		}
-	}
-	msgN := msg.Serialize(buf)
-	if msgN < 0 {
-		// Message larger than buffer, silent drop
-		return nil
 	}
 	return io.Conn.SendDatagram(buf[:msgN])
 }
@@ -430,11 +477,11 @@ func (io *udpIOImpl) Hook(packets [][]byte, reqAddr *string) (bool, error) {
 }
 
 func (io *udpIOImpl) UDP(reqAddr string) (UDPConn, error) {
-	return io.Outbound.UDP(reqAddr)
+	return io.Outbound.UDP(io.RequestInfo, reqAddr)
 }
 
 func (io *udpIOImpl) CheckUDP(reqAddr string) error {
-	return io.Outbound.CheckUDP(reqAddr)
+	return io.Outbound.CheckUDP(io.RequestInfo, reqAddr)
 }
 
 type udpEventLoggerImpl struct {

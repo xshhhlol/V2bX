@@ -21,6 +21,8 @@ The current Freedom outbound blocks private destinations by default, including l
 
 The sing core and Xray share `github.com/xtls/reality`. Our sing fork accepts both the old raw-byte private key and the newer `*ecdh.PrivateKey` API. Keep that compatibility patch when updating the sing dependency; the combined-core build is required even for Xray-only upgrades.
 
+Standalone Hy2 v2.14.1 and Xray share `github.com/apernet/quic-go`. The combined binary retains the previous v0.63 revision because Xray v26.11.9 expects a single result from `HTTPStream()`. Remove the version-specific replacement when Xray accepts the v0.65 API. Run the Hy2 UDP accounting tests along with the H2/H3 round trips whenever this pin changes.
+
 ## Upgrade procedure
 
 1. Check the official stable release and its Go requirement. Resolve its exact commit; pin that commit's Go module version. Avoid `@main` or automatic production upgrades.

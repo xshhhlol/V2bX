@@ -8,6 +8,7 @@ import (
 	"github.com/InazumaV/V2bX/conf"
 	vCore "github.com/InazumaV/V2bX/core"
 	"github.com/InazumaV/V2bX/limiter"
+	"github.com/apernet/hysteria/core/v2/server"
 	"go.uber.org/zap"
 )
 
@@ -25,7 +26,6 @@ func trafficTestNode(tb testing.TB, count int) (*Hysteria2, *HookServer, *vCore.
 	hook := &HookServer{Tag: trafficTestTag, logger: zap.NewNop()}
 	h := &Hysteria2{
 		Hy2nodes: map[string]Hysteria2node{trafficTestTag: {Tag: trafficTestTag, TrafficLogger: hook}},
-		Auth:     &V2bX{usersMap: map[string]int{}},
 	}
 	return h, hook, &vCore.AddUsersParams{Tag: trafficTestTag, Users: users}
 }
@@ -64,6 +64,36 @@ func BenchmarkHy2LogTraffic500(b *testing.B) {
 				return
 			}
 			i = (i + 1) % len(active)
+		}
+	})
+}
+
+// Exercise the connection-bound path used by both TCP copy and UDP messages.
+func BenchmarkHy2SessionLogTraffic500(b *testing.B) {
+	h, hook, p := trafficTestNode(b, 5000)
+	if err := h.ApplyUsers(p, nil); err != nil {
+		b.Fatal(err)
+	}
+	active := p.Users[:500]
+	sessions := make([]*server.AuthenticatedSession, len(active))
+	for i, u := range active {
+		sessions[i] = hook.AuthenticateSession(nil, u.Uuid, 0, func() {})
+		if sessions[i] == nil {
+			b.Fatal("authentication rejected")
+		}
+		defer sessions[i].Release()
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			s := sessions[i]
+			if !s.TrafficLogger.LogTraffic(s.ID, 0, 1200) {
+				b.Error("traffic rejected")
+				return
+			}
+			i = (i + 1) % len(sessions)
 		}
 	})
 }

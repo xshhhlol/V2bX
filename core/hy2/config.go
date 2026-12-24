@@ -3,6 +3,7 @@ package hy2
 import (
 	"crypto/tls"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -15,7 +16,6 @@ import (
 	"github.com/InazumaV/V2bX/conf"
 	"github.com/apernet/hysteria/core/v2/server"
 	"github.com/apernet/hysteria/extras/v2/correctnet"
-	"github.com/apernet/hysteria/extras/v2/masq"
 	"github.com/apernet/hysteria/extras/v2/obfs"
 	"github.com/apernet/hysteria/extras/v2/outbounds"
 	"github.com/apernet/hysteria/extras/v2/sniff"
@@ -86,7 +86,7 @@ func (n *Hysteria2node) getQUICConfig(config *serverConfig) (*server.QUICConfig,
 	} else if config.QUIC.InitStreamReceiveWindow < 16384 {
 		return nil, fmt.Errorf("QUICConfig.InitialStreamReceiveWindowf must be at least 16384")
 	} else {
-		quic.InitialConnectionReceiveWindow = config.QUIC.InitConnectionReceiveWindow
+		quic.InitialStreamReceiveWindow = config.QUIC.InitStreamReceiveWindow
 	}
 	if config.QUIC.MaxStreamReceiveWindow == 0 {
 		quic.MaxStreamReceiveWindow = defaultStreamReceiveWindow
@@ -123,8 +123,8 @@ func (n *Hysteria2node) getQUICConfig(config *serverConfig) (*server.QUICConfig,
 	} else {
 		quic.MaxIncomingStreams = config.QUIC.MaxIncomingStreams
 	}
-	// todo fix !linux && !windows && !darwin
-	quic.DisablePathMTUDiscovery = false
+	// Hysteria also disables discovery on unsupported platforms.
+	quic.DisablePathMTUDiscovery = config.QUIC.DisablePathMTUDiscovery
 
 	return quic, nil
 }
@@ -157,16 +157,17 @@ func (n *Hysteria2node) getConn(info *panel.NodeInfo, config *conf.Options) (net
 	return wrapped, nil
 }
 
-func (n *Hysteria2node) getBandwidthConfig(info *panel.NodeInfo) *server.BandwidthConfig {
-	band := &server.BandwidthConfig{}
-	if info.Hysteria2.UpMbps != 0 {
-		band.MaxTx = (uint64)(info.Hysteria2.UpMbps * Megabyte / 8)
+func (n *Hysteria2node) getBandwidthConfig(info *panel.NodeInfo) (server.BandwidthConfig, error) {
+	// Convert before multiplying so Mbps above 2147 also work on 32-bit nodes.
+	const bytesPerMbps = Megabyte / 8
+	up, down := info.Hysteria2.UpMbps, info.Hysteria2.DownMbps
+	if up < 0 || down < 0 || uint64(up) > math.MaxUint64/bytesPerMbps || uint64(down) > math.MaxUint64/bytesPerMbps {
+		return server.BandwidthConfig{}, fmt.Errorf("invalid Hysteria2 bandwidth in Mbps: up=%d down=%d", up, down)
 	}
-	if info.Hysteria2.DownMbps != 0 {
-		band.MaxRx = (uint64)(info.Hysteria2.DownMbps * Megabyte / 8)
-
-	}
-	return band
+	return server.BandwidthConfig{
+		MaxTx: uint64(up) * bytesPerMbps,
+		MaxRx: uint64(down) * bytesPerMbps,
+	}, nil
 }
 
 func (n *Hysteria2node) getRequestHook(c *serverConfig) (server.RequestHook, error) {
@@ -253,35 +254,24 @@ func (n *Hysteria2node) getOutboundConfig(c *serverConfig) (server.Outbound, err
 	}
 	var uOb outbounds.PluggableOutbound // "unified" outbound
 
-	// ACL
-	hasACL := false
-	if c.ACL.File != "" && len(c.ACL.Inline) > 0 {
-		return nil, fmt.Errorf("cannot set both acl.file and acl.inline")
+	// Keep existing acl.inline and acl.file deployments on the same guarded
+	// outbounds as native expression rules. Translate only at configuration time.
+	rules, field, err := c.ACL.aclRules()
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", field, err)
 	}
-	gLoader := &GeoLoader{
-		GeoIPFilename:   c.ACL.GeoIP,
-		GeoSiteFilename: c.ACL.GeoSite,
-		UpdateInterval:  c.ACL.GeoUpdateInterval,
-		Logger:          n.Logger,
-	}
-
-	if c.ACL.File != "" {
-		hasACL = true
-		acl, err := outbounds.NewACLEngineFromFile(c.ACL.File, obs, gLoader)
+	hasACL := field != ""
+	if hasACL {
+		uOb, err = outbounds.NewACLEngine(rules, obs, &GeoLoader{
+			GeoIPFilename:   c.ACL.GeoIP,
+			GeoSiteFilename: c.ACL.GeoSite,
+			UpdateInterval:  c.ACL.GeoUpdateInterval,
+			Logger:          n.Logger,
+		})
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%s: %w", field, err)
 		}
-		uOb = acl
-	} else if len(c.ACL.Inline) > 0 {
-		n.Logger.Debug("found ACL Inline:", zap.Strings("Inline", c.ACL.Inline))
-		hasACL = true
-		acl, err := outbounds.NewACLEngineFromString(strings.Join(c.ACL.Inline, "\n"), obs, gLoader)
-		if err != nil {
-			return nil, err
-		}
-		uOb = acl
 	} else {
-		// No ACL, use the first outbound
 		uOb = obs[0].Outbound
 	}
 
@@ -329,7 +319,7 @@ func configuredResolver(c *serverConfig, uOb outbounds.PluggableOutbound, hasACL
 	return uOb, nil
 }
 
-func (n *Hysteria2node) getMasqHandler(tlsconfig *server.TLSConfig, conn net.PacketConn, c *serverConfig) (http.Handler, error) {
+func (n *Hysteria2node) getMasqHandler(c *serverConfig) (http.Handler, error) {
 	var handler http.Handler
 	switch strings.ToLower(c.Masquerade.Type) {
 	case "", "404":
@@ -394,26 +384,18 @@ func (n *Hysteria2node) getMasqHandler(tlsconfig *server.TLSConfig, conn net.Pac
 	default:
 		return nil, fmt.Errorf("masquerade.type unsupported masquerade type")
 	}
-	MasqHandler := &masqHandlerLogWrapper{H: handler, QUIC: true, Logger: n.Logger}
-
-	if c.Masquerade.ListenHTTP != "" || c.Masquerade.ListenHTTPS != "" {
-		if c.Masquerade.ListenHTTP != "" && c.Masquerade.ListenHTTPS == "" {
-			return nil, fmt.Errorf("masquerade.listenHTTPS having only HTTP server without HTTPS is not supported")
-		}
-		s := masq.MasqTCPServer{
-			QUICPort:  extractPortFromAddr(conn.LocalAddr().String()),
-			HTTPSPort: extractPortFromAddr(c.Masquerade.ListenHTTPS),
-			Handler:   &masqHandlerLogWrapper{H: handler, QUIC: false, Logger: n.Logger},
-			TLSConfig: &tls.Config{
-				Certificates:   tlsconfig.Certificates,
-				GetCertificate: tlsconfig.GetCertificate,
-			},
-			ForceHTTPS: c.Masquerade.ForceHTTPS,
-		}
-		go runMasqTCPServer(&s, c.Masquerade.ListenHTTP, c.Masquerade.ListenHTTPS, n.Logger)
+	if strings.EqualFold(c.Masquerade.Type, "string") || strings.EqualFold(c.Masquerade.Type, "file") {
+		// Static handlers must not acknowledge CONNECT as a successful tunnel.
+		staticHandler := handler
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodConnect {
+				http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+				return
+			}
+			staticHandler.ServeHTTP(w, r)
+		})
 	}
-
-	return MasqHandler, nil
+	return handler, nil
 }
 
 func (n *Hysteria2node) getHyConfig(info *panel.NodeInfo, config *conf.Options, c *serverConfig) (*server.Config, error) {
@@ -425,7 +407,7 @@ func (n *Hysteria2node) getHyConfig(info *panel.NodeInfo, config *conf.Options, 
 	if err != nil {
 		return nil, err
 	}
-	conn, err := n.getConn(info, config)
+	bandwidth, err := n.getBandwidthConfig(info)
 	if err != nil {
 		return nil, err
 	}
@@ -437,8 +419,19 @@ func (n *Hysteria2node) getHyConfig(info *panel.NodeInfo, config *conf.Options, 
 	if err != nil {
 		return nil, err
 	}
-	Masq, err := n.getMasqHandler(tls, conn, c)
+	// Bind only after validating the ACL, so a rejected config never holds the port.
+	conn, err := n.getConn(info, config)
 	if err != nil {
+		return nil, err
+	}
+	handler, err := n.getMasqHandler(c)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	cleanup, err := n.bindMasquerade(c, tls, conn, handler)
+	if err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
 	return &server.Config{
@@ -448,34 +441,15 @@ func (n *Hysteria2node) getHyConfig(info *panel.NodeInfo, config *conf.Options, 
 		RequestHook:           sniff,
 		RequestScope:          scopeRequest,
 		Outbound:              Outbound,
-		BandwidthConfig:       *n.getBandwidthConfig(info),
+		BandwidthConfig:       bandwidth,
 		IgnoreClientBandwidth: info.Hysteria2.Ignore_Client_Bandwidth,
 		DisableUDP:            c.DisableUDP,
 		UDPIdleTimeout:        c.UDPIdleTimeout,
 		EventLogger:           n.EventLogger,
 		TrafficLogger:         n.TrafficLogger,
-		MasqHandler:           Masq,
+		MasqHandler:           &masqHandlerLogWrapper{H: handler, QUIC: true, Logger: n.Logger},
+		Cleanup:               cleanup,
 	}, nil
-}
-
-func runMasqTCPServer(s *masq.MasqTCPServer, httpAddr, httpsAddr string, logger *zap.Logger) {
-	errChan := make(chan error, 2)
-	if httpAddr != "" {
-		go func() {
-			logger.Info("masquerade HTTP server up and running", zap.String("listen", httpAddr))
-			errChan <- s.ListenAndServeHTTP(httpAddr)
-		}()
-	}
-	if httpsAddr != "" {
-		go func() {
-			logger.Info("masquerade HTTPS server up and running", zap.String("listen", httpsAddr))
-			errChan <- s.ListenAndServeHTTPS(httpsAddr)
-		}()
-	}
-	err := <-errChan
-	if err != nil {
-		logger.Fatal("failed to serve masquerade HTTP(S)", zap.Error(err))
-	}
 }
 
 func extractPortFromAddr(addr string) int {

@@ -35,7 +35,6 @@ type udpSessionEntry struct {
 	ID           uint32
 	OverrideAddr string // Ignore the address in the UDP message, always use this if not empty
 	OriginalAddr string // The original address in the UDP message
-	D            *frag.Defragger
 	Last         *utils.AtomicTime
 	IO           udpIO
 
@@ -48,6 +47,10 @@ type udpSessionEntry struct {
 	closed   bool
 
 	aclCache map[string]error
+
+	// Allocated only for fragmented packets. connLock serializes fragment
+	// processing with expiry and session teardown, never ordinary forwarding.
+	fragments *udpFragmentWindow
 }
 
 func newUDPSessionEntry(
@@ -57,7 +60,6 @@ func newUDPSessionEntry(
 ) (e *udpSessionEntry) {
 	e = &udpSessionEntry{
 		ID:   id,
-		D:    &frag.Defragger{},
 		Last: utils.NewAtomicTime(time.Now()),
 		IO:   io,
 
@@ -81,6 +83,7 @@ func (e *udpSessionEntry) CloseWithErr(err error) {
 	}
 
 	e.closed = true
+	e.fragments = nil
 	if e.conn != nil {
 		_ = e.conn.Close()
 	}
@@ -96,10 +99,14 @@ func (e *udpSessionEntry) CloseWithErr(err error) {
 // Until the connection is established, messages are held back instead, and are
 // written together once the hook is done with them.
 func (e *udpSessionEntry) Feed(msg *protocol.UDPMessage) (int, error) {
-	e.Last.Set(time.Now())
-	dfMsg := e.D.Feed(msg)
-	if dfMsg == nil {
-		return 0, nil
+	now := time.Now()
+	e.Last.Set(now)
+	dfMsg := msg
+	if msg.FragCount > 1 {
+		dfMsg = e.reassemble(msg, now)
+		if dfMsg == nil {
+			return 0, nil
+		}
 	}
 	if e.conn != nil {
 		return e.write(dfMsg)
@@ -214,13 +221,19 @@ func (e *udpSessionEntry) initConn(firstAddr, addr string) error {
 // Exit when either the underlying UDP connection returns error (e.g. closed),
 // or the IO returns error when sending.
 func (e *udpSessionEntry) receiveLoop() {
-	udpBuf := make([]byte, protocol.MaxUDPSize)
-	msgBuf := make([]byte, protocol.MaxUDPSize)
+	// The extra byte distinguishes a full-size reply from a truncated one.
+	udpBuf := make([]byte, protocol.MaxUDPSize+1)
+	var msgBuf []byte
+	// Reused for every packet, SendMessage does not keep it
+	msg := &protocol.UDPMessage{}
 	for {
 		udpN, rAddr, err := e.conn.ReadFrom(udpBuf)
 		if err != nil {
 			e.CloseWithErr(err)
 			return
+		}
+		if udpN > protocol.MaxUDPSize {
+			continue
 		}
 		e.Last.Set(time.Now())
 
@@ -230,14 +243,25 @@ func (e *udpSessionEntry) receiveLoop() {
 			// may not treat it as the same UDP session.
 			rAddr = e.OriginalAddr
 		}
+		if len(rAddr) > protocol.MaxAddressLength {
+			continue
+		}
 
-		msg := &protocol.UDPMessage{
+		*msg = protocol.UDPMessage{
 			SessionID: e.ID,
 			PacketID:  0,
 			FragID:    0,
 			FragCount: 1,
 			Addr:      rAddr,
 			Data:      udpBuf[:udpN],
+		}
+		// Like SagerNet/sing-quic 7e0a5869 (hysteria2/packet.go), size for
+		// header + payload. Reuse the scratch space and let QUIC determine
+		// the fragment size, even for a full 4096-byte reply.
+		if size := msg.Size(); size > len(msgBuf) {
+			// Bound growth by one full reply at the current address length.
+			grow := min(2*len(msgBuf), protocol.MaxUDPSize+msg.HeaderSize())
+			msgBuf = make([]byte, max(size, protocol.MaxDatagramFrameSize, grow))
 		}
 		err = sendMessageAutoFrag(e.IO, msgBuf, msg)
 		if err != nil {
@@ -248,10 +272,14 @@ func (e *udpSessionEntry) receiveLoop() {
 }
 
 // sendMessageAutoFrag tries to send a UDP message as a whole first,
-// but if it fails due to quic.ErrMessageTooLarge, it tries again by
+// but if it fails due to quic.DatagramTooLargeError, it tries again by
 // fragmenting the message.
 func sendMessageAutoFrag(io udpIO, buf []byte, msg *protocol.UDPMessage) error {
 	err := io.SendMessage(buf, msg)
+	if err == nil {
+		// Keep the errors.As target off the successful send path.
+		return nil
+	}
 	var errTooLarge *quic.DatagramTooLargeError
 	if errors.As(err, &errTooLarge) {
 		// Message too large, try fragmentation
@@ -330,6 +358,10 @@ func (m *udpSessionManager) cleanup(idleOnly bool) {
 	for _, entry := range m.m {
 		if !idleOnly || now.Sub(entry.Last.Get()) > m.idleTimeout {
 			timeoutEntry = append(timeoutEntry, entry)
+		} else {
+			// Expire incomplete packets even if the association stays busy
+			// with unfragmented traffic. Reuse the existing cleanup ticker.
+			entry.expireFragments(now)
 		}
 	}
 	m.mutex.RUnlock()
@@ -342,8 +374,11 @@ func (m *udpSessionManager) cleanup(idleOnly bool) {
 }
 
 func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
+	// The dial and close callbacks live for the entire association. Capture
+	// only the ID so the first datagram can be released after forwarding.
+	sessionID := msg.SessionID
 	m.mutex.RLock()
-	entry := m.m[msg.SessionID]
+	entry := m.m[sessionID]
 	m.mutex.RUnlock()
 
 	// Create a new session if not exists
@@ -354,25 +389,25 @@ func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
 		}
 		dialFunc := func(addr string) (UDPConn, error) {
 			// Log the event
-			m.eventLogger.New(msg.SessionID, addr)
+			m.eventLogger.New(sessionID, addr)
 			// Dial target
 			return io.UDP(addr)
 		}
 		exitFunc := func(err error) {
 			// Log the event
-			m.eventLogger.Close(entry.ID, err)
+			m.eventLogger.Close(sessionID, err)
 
 			// Remove the session from the map
 			m.mutex.Lock()
-			delete(m.m, entry.ID)
+			delete(m.m, sessionID)
 			m.mutex.Unlock()
 		}
 
-		entry = newUDPSessionEntry(msg.SessionID, io, dialFunc, exitFunc)
+		entry = newUDPSessionEntry(sessionID, io, dialFunc, exitFunc)
 
 		// Insert the session into the map
 		m.mutex.Lock()
-		m.m[msg.SessionID] = entry
+		m.m[sessionID] = entry
 		m.mutex.Unlock()
 	}
 

@@ -123,11 +123,13 @@ type serverConfigSniff struct {
 }
 
 type serverConfigACL struct {
-	File              string        `mapstructure:"file"`
-	Inline            []string      `mapstructure:"inline"`
-	GeoIP             string        `mapstructure:"geoip"`
-	GeoSite           string        `mapstructure:"geosite"`
-	GeoUpdateInterval time.Duration `mapstructure:"geoUpdateInterval"`
+	File              string                `mapstructure:"file"`
+	Inline            []string              `mapstructure:"inline"`
+	Rules             []serverConfigACLRule `mapstructure:"rules"`
+	RulesFile         string                `mapstructure:"rulesFile"`
+	GeoIP             string                `mapstructure:"geoip"`
+	GeoSite           string                `mapstructure:"geosite"`
+	GeoUpdateInterval time.Duration         `mapstructure:"geoUpdateInterval"`
 }
 
 type serverConfigOutboundDirect struct {

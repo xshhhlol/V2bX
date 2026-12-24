@@ -68,7 +68,7 @@ func BenchmarkHy2Loopback300(b *testing.B) {
 	}
 	s, err := server.NewServer(&server.Config{
 		Conn: sock, TLSConfig: server.TLSConfig{Certificates: certs.TLS.Certificates},
-		Authenticator: h.Auth, EventLogger: &serverLogger{Tag: p.Tag, logger: n.Logger}, TrafficLogger: traffic,
+		Authenticator: traffic, EventLogger: &serverLogger{Tag: p.Tag, logger: n.Logger, sessionAdmission: true}, TrafficLogger: traffic,
 		Outbound: out, RequestHook: hook, RequestScope: scopeRequest,
 	})
 	if err != nil {

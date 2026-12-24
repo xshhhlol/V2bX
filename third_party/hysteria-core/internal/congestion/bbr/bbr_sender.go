@@ -448,7 +448,11 @@ func (b *bbrSender) OnPacketSent(
 	bytes congestion.ByteCount,
 	isRetransmittable bool,
 ) {
-	b.pacer.SentPacket(sentTime, bytes)
+	// quic-go passes isAckEliciting here. Pure ACKs do not consume
+	// BBR's paced data budget, even on a busy bidirectional connection.
+	if isRetransmittable {
+		b.pacer.SentPacket(sentTime, bytes)
+	}
 
 	b.lastSentPacket = packetNumber
 	b.bytesInFlight = bytesInFlight
@@ -875,6 +879,8 @@ func (b *bbrSender) maybeEnterOrExitProbeRtt(now monotime.Time, isRoundStart, mi
 			if b.bytesInFlight < b.probeRttCongestionWindow()+congestion.MaxPacketBufferSize {
 				b.exitProbeRttAt = now.Add(probeRttTime)
 				b.probeRttRoundPassed = false
+				// Ignore ACKs for packets sent before the window drained.
+				b.currentRoundTripEnd = b.lastSentPacket
 			}
 		} else {
 			if isRoundStart {

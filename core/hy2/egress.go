@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync/atomic"
 
 	"github.com/InazumaV/V2bX/limiter"
 	"github.com/apernet/hysteria/extras/v2/outbounds"
@@ -71,6 +72,7 @@ func (e *checkedEgress) TCP(a *outbounds.AddrEx) (net.Conn, error) {
 }
 
 func (e *checkedEgress) UDP(a *outbounds.AddrEx) (outbounds.UDPConn, error) {
+	host := a.Host // check may replace a hostname with the vetted IP.
 	if err := e.check(a); err != nil {
 		return nil, err
 	}
@@ -78,7 +80,9 @@ func (e *checkedEgress) UDP(a *outbounds.AddrEx) (outbounds.UDPConn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &checkedPacketEgress{c, e}, nil
+	guard := &checkedPacketEgress{UDPConn: c, egress: e}
+	guard.remember(host, a.Port, a.ResolveInfo)
+	return guard, nil
 }
 
 func (e *checkedEgress) CheckUDP(a *outbounds.AddrEx) error {
@@ -91,11 +95,39 @@ func (e *checkedEgress) CheckUDP(a *outbounds.AddrEx) error {
 type checkedPacketEgress struct {
 	outbounds.UDPConn
 	egress *checkedEgress
+	last   atomic.Pointer[udpResolution]
+}
+
+// Mirror the direct outbound's one-target cache when the panel requires IP
+// checks before every write. Cache only the DNS answer, never a policy decision.
+type udpResolution struct {
+	host string
+	port uint16
+	info *outbounds.ResolveInfo
+}
+
+func (c *checkedPacketEgress) remember(host string, port uint16, info *outbounds.ResolveInfo) {
+	if info == nil || info.IPv4 == nil && info.IPv6 == nil {
+		if c.last.Load() != nil {
+			c.last.Store(nil)
+		}
+		return
+	}
+	c.last.Store(&udpResolution{host, port, info})
 }
 
 func (c *checkedPacketEgress) WriteTo(b []byte, a *outbounds.AddrEx) (int, error) {
+	host := a.Host
+	last := c.last.Load()
+	same := last != nil && host == last.host && a.Port == last.port
+	if same && a.ResolveInfo == nil {
+		a.ResolveInfo = last.info
+	}
 	if err := c.egress.check(a); err != nil {
 		return 0, err
+	}
+	if !same || a.ResolveInfo != last.info {
+		c.remember(host, a.Port, a.ResolveInfo)
 	}
 	return c.UDPConn.WriteTo(b, a)
 }

@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/InazumaV/V2bX/common/auditpacket"
 	"net"
 	"strings"
 	"time"
 
+	"github.com/InazumaV/V2bX/common/auditpacket"
 	"github.com/InazumaV/V2bX/limiter"
 	"github.com/apernet/hysteria/core/v2/server"
 	"github.com/sagernet/sing-box/adapter"
@@ -26,14 +26,14 @@ type auditOutbound struct {
 }
 
 func auditDestination(tag, network, address string) error {
-	return auditCachedDestination(tag, network, address, nil)
-}
-
-func auditCachedDestination(tag, network, address string, cache *limiter.DestinationCache) error {
 	l, err := limiter.GetLimiter(tag)
 	if err != nil {
 		return fmt.Errorf("audit limiter: %w", err)
 	}
+	return auditCachedDestination(l, network, address, nil)
+}
+
+func auditCachedDestination(l *limiter.Limiter, network, address string, cache *limiter.DestinationCache) error {
 	if _, _, err := net.SplitHostPort(address); err != nil {
 		return err
 	}
@@ -50,22 +50,22 @@ func auditCachedDestination(tag, network, address string, cache *limiter.Destina
 	return nil
 }
 
-func (o *auditOutbound) TCP(address string) (net.Conn, error) {
+func (o *auditOutbound) TCP(info *server.RequestInfo, address string) (net.Conn, error) {
 	if err := auditDestination(o.tag, "tcp", address); err != nil {
 		o.visit.record(address, "", err)
 		return nil, err
 	}
-	conn, err := o.Outbound.TCP(address)
+	conn, err := o.Outbound.TCP(info, address)
 	o.visit.record(address, "", err)
 	return conn, err
 }
 
-func (o *auditOutbound) UDP(address string) (server.UDPConn, error) {
+func (o *auditOutbound) UDP(info *server.RequestInfo, address string) (server.UDPConn, error) {
 	if err := auditDestination(o.tag, "udp", address); err != nil {
 		o.visit.record(address, "", err)
 		return nil, err
 	}
-	conn, err := o.Outbound.UDP(address)
+	conn, err := o.Outbound.UDP(info, address)
 	if err != nil {
 		o.visit.record(address, "", err)
 		return nil, err
@@ -73,12 +73,12 @@ func (o *auditOutbound) UDP(address string) (server.UDPConn, error) {
 	return &auditUDPConn{UDPConn: conn, tag: o.tag, visit: o.visit}, nil
 }
 
-func (o *auditOutbound) CheckUDP(address string) error {
+func (o *auditOutbound) CheckUDP(info *server.RequestInfo, address string) error {
 	if err := auditDestination(o.tag, "udp", address); err != nil {
 		o.visit.record(address, "", err)
 		return err
 	}
-	err := o.Outbound.CheckUDP(address)
+	err := o.Outbound.CheckUDP(info, address)
 	if err != nil {
 		o.visit.record(address, "", err)
 	}
@@ -96,12 +96,12 @@ type auditUDPConn struct {
 }
 
 func (c *auditUDPConn) WriteTo(payload []byte, address string) (int, error) {
-	if err := auditCachedDestination(c.tag, "udp", address, &c.cache); err != nil {
-		c.visit.record(address, "", err)
-		return 0, err
-	}
 	l, err := limiter.GetLimiter(c.tag)
 	if err != nil {
+		return 0, fmt.Errorf("audit limiter: %w", err)
+	}
+	if err := auditCachedDestination(l, "udp", address, &c.cache); err != nil {
+		c.visit.record(address, "", err)
 		return 0, err
 	}
 	var domain, proto string

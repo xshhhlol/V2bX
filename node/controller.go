@@ -2,8 +2,8 @@ package node
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/InazumaV/V2bX/api/panel"
@@ -25,7 +25,15 @@ type Controller struct {
 	stopVisits                context.CancelFunc
 	visitDone                 chan struct{}
 	limiter                   *limiter.Limiter
-	traffic                   map[string]int64
+	stateMu                   sync.Mutex // serializes local snapshots with node replacement, never held across reporting HTTP
+	traffic                   map[int]int64
+	queued                    map[int][2]int64
+	pending                   panel.ReportBatch
+	visitPending              panel.ReportBatch
+	visitCount                int
+	visitInterval             chan time.Duration
+	aliveAt                   time.Time
+	embeddedAlive             map[int]int
 	userList                  []panel.UserInfo
 	aliveMap                  map[int]int
 	info                      *panel.NodeInfo
@@ -48,25 +56,29 @@ func NewController(server vCore.Core, api *panel.Client, config *conf.Options) *
 }
 
 // Start implement the Start() function of the service interface
-func (c *Controller) Start() error {
+func (c *Controller) Start() (startErr error) {
 	// First fetch Node Info
 	var err error
 	node, err := c.apiClient.GetNodeInfo()
 	if err != nil {
 		return fmt.Errorf("get node info error: %s", err)
 	}
+	if node == nil {
+		return fmt.Errorf("missing initial node config")
+	}
 	// Update user
 	c.userList, err = c.apiClient.GetUserList()
 	if err != nil {
 		return fmt.Errorf("get user list error: %s", err)
 	}
-	if len(c.userList) == 0 {
-		return errors.New("add users error: not have any user")
+	if c.userList == nil {
+		return fmt.Errorf("no initial user snapshot")
 	}
-	c.aliveMap, err = c.apiClient.GetUserAlive()
-	if err != nil {
-		return fmt.Errorf("failed to get user alive list: %s", err)
+	if err = validateAccounts(node.Type, c.userList); err != nil {
+		return err
 	}
+	alive, aliveErr := c.apiClient.GetUserAlive()
+	c.updateAlive(c.userList, alive, aliveErr)
 	if len(c.Options.Name) == 0 {
 		c.tag = c.buildNodeTag(node)
 	} else {
@@ -75,6 +87,11 @@ func (c *Controller) Start() error {
 
 	// add limiter
 	l := limiter.AddLimiter(c.tag, &c.LimitConfig, c.userList, c.aliveMap)
+	defer func() {
+		if startErr != nil {
+			limiter.DeleteLimiter(c.tag)
+		}
+	}()
 	// add rule limiter
 	if err = l.UpdateRule(&node.Rules); err != nil {
 		return fmt.Errorf("update rule error: %s", err)
@@ -101,9 +118,11 @@ func (c *Controller) Start() error {
 		NodeInfo: node,
 	})
 	if err != nil {
+		_ = c.server.DelNode(c.tag)
 		return fmt.Errorf("add users error: %s", err)
 	}
 	log.WithField("tag", c.tag).Infof("Added %d new users", added)
+	c.apiClient.ConfirmUsers()
 	c.apiClient.ConfirmNode(node)
 	c.info = node
 	if c.auditNode() {
@@ -115,37 +134,32 @@ func (c *Controller) Start() error {
 
 // Close implement the Close() function of the service interface
 func (c *Controller) Close() error {
+	c.apiClient.StopPolling()
+	for _, job := range []*task.Task{c.nodeInfoMonitorPeriodic, c.userReportPeriodic, c.renewCertPeriodic, c.dynamicSpeedLimitPeriodic, c.onlineIpReportPeriodic} {
+		if job != nil {
+			job.CloseAndWait()
+		}
+	}
 	if c.stopVisits != nil {
 		c.stopVisits()
 		<-c.visitDone
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	}
+	defer limiter.DeleteLimiter(c.tag)
+	var closeErr error
+	if !c.nodeDown {
+		c.queueTraffic(vCore.DrainUserTraffic(c.server, c.tag))
+		closeErr = c.server.DelNode(c.tag)
+		c.nodeDown = closeErr == nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.flushTraffic(ctx); err != nil {
+		log.WithField("tag", c.tag).WithError(err).Error("Unconfirmed traffic at shutdown")
+	}
+	if c.stopVisits != nil {
 		c.flushVisits(ctx)
-		cancel()
 	}
-	limiter.DeleteLimiter(c.tag)
-	if c.nodeInfoMonitorPeriodic != nil {
-		c.nodeInfoMonitorPeriodic.Close()
-	}
-	if c.userReportPeriodic != nil {
-		c.userReportPeriodic.Close()
-	}
-	if c.renewCertPeriodic != nil {
-		c.renewCertPeriodic.Close()
-	}
-	if c.dynamicSpeedLimitPeriodic != nil {
-		c.dynamicSpeedLimitPeriodic.Close()
-	}
-	if c.onlineIpReportPeriodic != nil {
-		c.onlineIpReportPeriodic.Close()
-	}
-	if c.nodeDown {
-		return nil
-	}
-	err := c.server.DelNode(c.tag)
-	if err != nil {
-		return fmt.Errorf("del node error: %s", err)
-	}
-	return nil
+	return closeErr
 }
 
 func (c *Controller) buildNodeTag(node *panel.NodeInfo) string {

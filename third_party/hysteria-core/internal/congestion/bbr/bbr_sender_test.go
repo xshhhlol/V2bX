@@ -2,8 +2,10 @@ package bbr
 
 import (
 	"testing"
+	"time"
 
 	"github.com/apernet/quic-go/congestion"
+	"github.com/apernet/quic-go/monotime"
 	"github.com/stretchr/testify/require"
 )
 
@@ -127,4 +129,37 @@ func TestParseProfile(t *testing.T) {
 
 	_, err = ParseProfile("turbo")
 	require.EqualError(t, err, `unsupported BBR profile "turbo"`)
+}
+
+func TestACKOnlyPreservesPacingBudget(t *testing.T) {
+	b := NewBbrSender(DefaultClock{}, 1200, ProfileStandard)
+	b.minRtt = 30 * time.Millisecond
+	now := monotime.Now()
+	budget := b.pacer.Budget(now)
+	b.OnPacketSent(now, 0, 1, 50, false)
+	require.Equal(t, budget, b.pacer.Budget(now))
+	b.OnPacketSent(now, 0, 2, 1200, true)
+	require.Equal(t, budget-1200, b.pacer.Budget(now))
+}
+
+func TestProbeRTTWaitsForFreshRound(t *testing.T) {
+	b := NewBbrSender(DefaultClock{}, 1200, ProfileStandard)
+	b.currentRoundTripEnd, b.lastSentPacket = 20, 25
+	now := monotime.Now()
+	b.maybeEnterOrExitProbeRtt(now, false, true)
+	after := now.Add(probeRttTime + time.Millisecond)
+	b.maybeEnterOrExitProbeRtt(after, b.updateRoundTripCounter(25), false)
+	require.Equal(t, bbrMode(bbrModeProbeRtt), b.mode)
+	b.lastSentPacket++
+	b.maybeEnterOrExitProbeRtt(after, b.updateRoundTripCounter(26), false)
+	require.NotEqual(t, bbrMode(bbrModeProbeRtt), b.mode)
+}
+
+func TestConservativeAckAggregationRetainsSampleRound(t *testing.T) {
+	b := NewBbrSender(DefaultClock{}, 1200, ProfileConservative)
+	m := b.sampler.maxAckHeightTracker
+	now := monotime.Now()
+	m.Update(0, false, 12, 30, 26, now, 1200)
+	m.Update(0, false, 12, 30, 27, now.Add(time.Millisecond), 1200)
+	require.Equal(t, roundTripCount(12), m.maxAckHeightFilter.GetBest().round)
 }

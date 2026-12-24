@@ -161,7 +161,7 @@ func TestShadowsocksClientCompatibilityAndUserRemoval(t *testing.T) {
 					t.Fatal("invalid credential accepted")
 				}
 				s.users.mapLock.RLock()
-				_, invalid := s.users.uidMap["short"]
+				_, invalid := s.users.uidMap[tag]["short"]
 				s.users.mapLock.RUnlock()
 				if invalid {
 					t.Fatal("failed batch changed user accounting")

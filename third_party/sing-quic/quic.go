@@ -78,20 +78,15 @@ func ApplyQUICOptions(quicConfig *quic.Config, options QUICOptions) {
 }
 
 func SetDesiredBufferSizes(conn any) {
-	// quic-go's internal protocol.DesiredReceiveBufferSize and protocol.DesiredSendBufferSize.
-	const desiredUDPBufferSize = 8 << 20
-	readCapable, canSetReadBuffer := common.Cast[interface {
-		SetReadBuffer(bytes int) error
-	}](conn)
-	if canSetReadBuffer {
-		_ = readCapable.SetReadBuffer(desiredUDPBufferSize)
+	socket, isSyscallConn := common.Cast[syscall.Conn](conn)
+	if !isSyscallConn {
+		return
 	}
-	writeCapable, canSetWriteBuffer := common.Cast[interface {
-		SetWriteBuffer(bytes int) error
-	}](conn)
-	if canSetWriteBuffer {
-		_ = writeCapable.SetWriteBuffer(desiredUDPBufferSize)
+	rawConn, err := socket.SyscallConn()
+	if err != nil {
+		return
 	}
+	quic.SetDesiredBufferSizes(rawConn)
 }
 
 var _ quic.IOActivityConn = (*syscallConn)(nil)
@@ -254,6 +249,9 @@ func Listen(conn net.PacketConn, config aTLS.ServerConfig, quicConfig *quic.Conf
 }
 
 func ListenWithOptions(conn net.PacketConn, config aTLS.ServerConfig, quicConfig *quic.Config, options ListenOptions) (Listener, error) {
+	if _, isSyscallConn := conn.(syscall.Conn); !isSyscallConn {
+		SetDesiredBufferSizes(conn)
+	}
 	quicConfig = quicConfigWithHandshakeTimeout(quicConfig, config.HandshakeTimeout())
 	if quicTLSConfig, isQUICConfig := config.(ServerConfig); isQUICConfig {
 		listener, err := quicTLSConfig.Listen(conn, quicConfig)
@@ -281,6 +279,9 @@ func ListenEarly(conn net.PacketConn, config aTLS.ServerConfig, quicConfig *quic
 }
 
 func ListenEarlyWithOptions(conn net.PacketConn, config aTLS.ServerConfig, quicConfig *quic.Config, options ListenOptions) (EarlyListener, error) {
+	if _, isSyscallConn := conn.(syscall.Conn); !isSyscallConn {
+		SetDesiredBufferSizes(conn)
+	}
 	quicConfig = quicConfigWithHandshakeTimeout(quicConfig, config.HandshakeTimeout())
 	if quicTLSConfig, isQUICConfig := config.(ServerConfig); isQUICConfig {
 		listener, err := quicTLSConfig.ListenEarly(conn, quicConfig)

@@ -57,7 +57,7 @@ func newSendTimeState(
 }
 
 type extraAckedEvent struct {
-	// The excess bytes acknowlwedged in the time delta for this event.
+	// The excess bytes acknowledged in the time delta for this event.
 	extraAcked congestion.ByteCount
 
 	// The bytes acknowledged and time delta from the event.
@@ -203,6 +203,7 @@ func (m *maxAckHeightTracker) Update(
 		extraAcked: extraBytesAcked,
 		bytesAcked: m.aggregationEpochBytes,
 		timeDelta:  aggregationDelta,
+		round:      roundTripCount,
 	}
 	m.maxAckHeightFilter.Update(newEvent, roundTripCount)
 	return extraBytesAcked

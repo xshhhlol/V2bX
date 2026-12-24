@@ -56,11 +56,12 @@ func (h *HookServer) RoutedConnection(ctx context.Context, conn net.Conn, m adap
 	}
 	taguuid := format.UserTag(m.Inbound, m.User)
 	ip := m.Source.Addr.String()
+	live := m.InboundType == "anytls" || m.InboundType == "tuic"
 	if b, r := l.CheckLimit(taguuid, ip, true, true); r {
 		conn.Close()
 		log.Error("[", m.Inbound, "] ", "Limited ", m.User, " by ip or conn")
 		return nil
-	} else if b != nil {
+	} else if b != nil && !live {
 		conn = rate.NewConnRateLimiter(conn, b)
 	}
 	// Existing installs can have no sniff action. Preserve any consumed bytes
@@ -81,6 +82,14 @@ func (h *HookServer) RoutedConnection(ctx context.Context, conn net.Conn, m adap
 	t := h.trafficCounter(m.Inbound)
 	if l.WatchesVisits() {
 		conn = &visitConn{Conn: conn, metadata: m, limiter: l}
+	}
+	if live {
+		item, ok := l.UserLimitInfo.Load(taguuid)
+		if !ok {
+			conn.Close()
+			return nil
+		}
+		return counter.NewLiveConnCounter(conn, t.GetCounter(m.User), item.(*limiter.UserLimitInfo))
 	}
 	conn = counter.NewConnCounter(conn, t.GetCounter(m.User))
 	return conn

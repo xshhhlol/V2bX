@@ -155,13 +155,13 @@ type Rules struct {
 func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 	const path = "/api/v1/server/UniProxy/config"
 	r, err := c.client.
-		R().
+		R().SetContext(c.poll).
 		SetHeader("If-None-Match", c.nodeEtag).
 		ForceContentType("application/json").
 		Get(path)
 
 	if err != nil || r == nil {
-		return nil, fmt.Errorf("fetch node config failed: %v", err)
+		return nil, fmt.Errorf("fetch node config failed: %v", redactVisitError(err))
 	}
 	if r.StatusCode() == 304 {
 		return nil, nil
@@ -327,6 +327,9 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 	// set interval
 	node.PushInterval = intervalToTime(cm.BaseConfig.PushInterval)
 	node.PullInterval = intervalToTime(cm.BaseConfig.PullInterval)
+	if node.PullInterval <= 0 || node.PushInterval <= 0 {
+		return nil, fmt.Errorf("invalid node update intervals")
+	}
 
 	node.Common = cm
 	// clear
@@ -336,6 +339,8 @@ func (c *Client) GetNodeInfo() (node *NodeInfo, err error) {
 	// Fingerprint the effective configuration before a core can modify it.
 	config := *node
 	config.Rules = Rules{}
+	// Refresh the two timers in place without restarting the listener.
+	config.PullInterval, config.PushInterval = 0, 0
 	encoded, err := json.Marshal(config)
 	if err != nil {
 		return nil, err
@@ -366,6 +371,6 @@ func intervalToTime(i interface{}) time.Duration {
 	case reflect.Float64:
 		return time.Duration(i.(float64)) * time.Second
 	default:
-		return time.Duration(reflect.ValueOf(i).Int()) * time.Second
+		return 0
 	}
 }

@@ -1,6 +1,7 @@
 package hy2
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/InazumaV/V2bX/api/panel"
@@ -19,44 +20,56 @@ type Hysteria2node struct {
 }
 
 func (h *Hysteria2) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) error {
-	var err error
-	hyconfig := &server.Config{}
 	var c serverConfig
 	v := viper.New()
 	if len(config.Hysteria2ConfigPath) != 0 {
 		v.SetConfigFile(config.Hysteria2ConfigPath)
 		if err := v.ReadInConfig(); err != nil {
-			h.Logger.Fatal("failed to read server config", zap.Error(err))
+			return err
 		}
 		if err := v.Unmarshal(&c); err != nil {
-			h.Logger.Fatal("failed to parse server config", zap.Error(err))
+			return err
 		}
+	}
+	traffic := &HookServer{
+		Tag:                   tag,
+		logger:                h.Logger,
+		ReportMinTrafficBytes: config.ReportMinTraffic * 1024,
 	}
 	n := Hysteria2node{
 		Tag:    tag,
 		Logger: h.Logger,
 		EventLogger: &serverLogger{
-			Tag:    tag,
-			logger: h.Logger,
+			sessionAdmission: true,
+			Tag:              tag,
+			logger:           h.Logger,
 		},
-		TrafficLogger: &HookServer{
-			Tag:                   tag,
-			logger:                h.Logger,
-			ReportMinTrafficBytes: config.ReportMinTraffic * 1024,
-		},
+		TrafficLogger: traffic,
 	}
 
-	hyconfig, err = n.getHyConfig(info, config, &c)
+	hyconfig, err := n.getHyConfig(info, config, &c)
 	if err != nil {
 		return err
 	}
-	hyconfig.Authenticator = h.Auth
+	hyconfig.Authenticator = traffic
 	s, err := server.NewServer(hyconfig)
 	if err != nil {
+		_ = hyconfig.Conn.Close()
+		if hyconfig.Cleanup != nil {
+			_ = hyconfig.Cleanup.Close()
+		}
 		return err
 	}
 	n.Hy2server = s
 	h.nodesMu.Lock()
+	if _, exists := h.Hy2nodes[tag]; exists {
+		h.nodesMu.Unlock()
+		_ = s.Close()
+		return fmt.Errorf("hy2 node %q already exists", tag)
+	}
+	if tcp, ok := hyconfig.Cleanup.(*masqListeners); ok {
+		tcp.serve(n.Logger)
+	}
 	h.Hy2nodes[tag] = n
 	h.nodesMu.Unlock()
 	go func() {
@@ -71,15 +84,21 @@ func (h *Hysteria2) AddNode(tag string, info *panel.NodeInfo, config *conf.Optio
 
 func (h *Hysteria2) DelNode(tag string) error {
 	h.nodesMu.Lock()
-	defer h.nodesMu.Unlock()
 	node, ok := h.Hy2nodes[tag]
+	delete(h.Hy2nodes, tag)
+	h.nodesMu.Unlock()
 	if !ok {
 		return nil
 	}
-	err := node.Hy2server.Close()
-	if err != nil {
-		return err
+	return node.close()
+}
+
+func (n *Hysteria2node) close() error {
+	if hook, ok := n.TrafficLogger.(*HookServer); ok {
+		hook.drain()
 	}
-	delete(h.Hy2nodes, tag)
-	return nil
+	if n.Hy2server == nil {
+		return nil
+	}
+	return n.Hy2server.Close()
 }

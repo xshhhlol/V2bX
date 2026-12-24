@@ -163,10 +163,19 @@ type RequestHook interface {
 // to make a "connected" UDP connection that does not accept packets from other addresses.
 // In fact, the default implementation simply uses net.ListenUDP for a "full-cone" behavior.
 // CheckUDP is used to check if a UDP packet to reqAddr is permitted (useful for e.g. ACL).
+// info describes the client connection the request comes from, and is never nil.
 type Outbound interface {
-	TCP(reqAddr string) (net.Conn, error)
-	UDP(reqAddr string) (UDPConn, error)
-	CheckUDP(reqAddr string) error
+	TCP(info *RequestInfo, reqAddr string) (net.Conn, error)
+	UDP(info *RequestInfo, reqAddr string) (UDPConn, error)
+	CheckUDP(info *RequestInfo, reqAddr string) error
+}
+
+// RequestInfo carries per-connection context to outbounds.
+// The same RequestInfo may be shared by multiple requests from the same client
+// connection, so implementations must not modify it.
+type RequestInfo struct {
+	AuthID     string   // ID returned by the Authenticator
+	ClientAddr net.Addr // Remote address of the client's QUIC connection
 }
 
 // UDPConn is like net.PacketConn, but uses string for addresses.
@@ -182,11 +191,11 @@ var defaultOutboundDialer = net.Dialer{
 	Timeout: 10 * time.Second,
 }
 
-func (o *defaultOutbound) TCP(reqAddr string) (net.Conn, error) {
+func (o *defaultOutbound) TCP(info *RequestInfo, reqAddr string) (net.Conn, error) {
 	return defaultOutboundDialer.Dial("tcp", reqAddr)
 }
 
-func (o *defaultOutbound) UDP(reqAddr string) (UDPConn, error) {
+func (o *defaultOutbound) UDP(info *RequestInfo, reqAddr string) (UDPConn, error) {
 	conn, err := net.ListenUDP("udp", nil)
 	if err != nil {
 		return nil, err
@@ -194,7 +203,7 @@ func (o *defaultOutbound) UDP(reqAddr string) (UDPConn, error) {
 	return &defaultUDPConn{conn}, nil
 }
 
-func (o *defaultOutbound) CheckUDP(reqAddr string) error {
+func (o *defaultOutbound) CheckUDP(info *RequestInfo, reqAddr string) error {
 	return nil
 }
 
@@ -229,6 +238,26 @@ type BandwidthConfig struct {
 // Authenticator is an interface that provides authentication logic.
 type Authenticator interface {
 	Authenticate(addr net.Addr, auth string, tx uint64) (ok bool, id string)
+}
+
+// SessionAuthenticator optionally binds accounting and revocation to one
+// authenticated QUIC connection. Ordinary Authenticators keep their existing
+// behavior. A nil result rejects the request through the usual masquerade path.
+type SessionAuthenticator interface {
+	AuthenticateSession(addr net.Addr, auth string, tx uint64, disconnect func()) *AuthenticatedSession
+}
+
+// TCPRateLimiter gates only application payloads. It never wraps the QUIC
+// transport, handshake, HTTP masquerade, protocol headers or UDP datagrams.
+type TCPRateLimiter interface {
+	Wait(int64)
+}
+
+type AuthenticatedSession struct {
+	TCPRate       TCPRateLimiter
+	ID            string
+	TrafficLogger TrafficLogger
+	Release       func()
 }
 
 // EventLogger is an interface that provides logging logic.
